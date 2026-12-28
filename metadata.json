@@ -1,0 +1,6 @@
+{
+  "name": "NAKSHATARA AI",
+  "description": "Enterprise agentic recruitment automation platform by Nakshatara IT Solutions Pvt. Ltd. — Smarter Hiring. Intelligent Decisions. Better Talent.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
