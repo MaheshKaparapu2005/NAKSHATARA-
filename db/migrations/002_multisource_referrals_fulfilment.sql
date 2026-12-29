@@ -139,3 +139,18 @@ CREATE TABLE IF NOT EXISTS candidate_employee_conversions (
 CREATE INDEX IF NOT EXISTS idx_candidate_referrals_employee ON candidate_referrals (referring_employee_id, status);
 CREATE INDEX IF NOT EXISTS idx_client_submissions_req ON client_candidate_submissions (requirement_id, status);
 CREATE INDEX IF NOT EXISTS idx_client_interviews_sub ON client_interviews (submission_id, status);
+
+CREATE TABLE IF NOT EXISTS source_channel_budgets (
+  id TEXT PRIMARY KEY,
+  organisation_id TEXT NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+  source TEXT NOT NULL,
+  annual_budget NUMERIC NOT NULL DEFAULT 0 CHECK (annual_budget >= 0),
+  cost_type TEXT NOT NULL CHECK (cost_type IN ('subscription', 'pay_per_click', 'referral_bonus', 'agency_fee', 'internal_ops')),
+  avg_placement_revenue NUMERIC NOT NULL DEFAULT 0 CHECK (avg_placement_revenue >= 0),
+  target_cph NUMERIC NOT NULL DEFAULT 0 CHECK (target_cph >= 0),
+  notes TEXT NOT NULL DEFAULT '',
+  updated_by_name TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (organisation_id, source)
+);
+

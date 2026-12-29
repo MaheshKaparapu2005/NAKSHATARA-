@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   detectDuplicateCandidates,
+  escapeCsvCell,
+  getPeriodBudgetFactor,
   matchExternalCandidatesToRequirement,
+  normalizeCandidateSource,
   parseCsvLine,
   toEmployeeReferralSafeView,
 } from '../server/candidateFulfilment.ts';
@@ -71,5 +74,30 @@ describe('Multi-Source Candidate Integration, Referrals & Fulfilment', () => {
     expect(hasPermission(candidate, 'referrals:submit')).toBe(false);
     expect(hasPermission(candidate, 'submissions:view')).toBe(false);
     expect(hasPermission(candidate, 'conversion:manage')).toBe(false);
+  });
+
+  it('normalizes legacy and new candidate sources and seeds ROI budgets for core channels', () => {
+    expect(normalizeCandidateSource('LinkedIn Authorised')).toBe('LinkedIn');
+    expect(normalizeCandidateSource('Referral')).toBe('Employee Referral');
+    expect(normalizeCandidateSource('Career Portal')).toBe('Company Career Website');
+    expect(normalizeCandidateSource('Agency Partner')).toBe('Recruitment Agency');
+    expect(normalizeCandidateSource('Campus Drive')).toBe('Campus Recruitment');
+    expect(normalizeCandidateSource('Indeed')).toBe('Indeed');
+    expect(normalizeCandidateSource('Naukri')).toBe('Naukri');
+
+    expect(getPeriodBudgetFactor('30d')).toBeCloseTo(1 / 12, 5);
+    expect(getPeriodBudgetFactor('90d')).toBe(0.25);
+    expect(getPeriodBudgetFactor('180d')).toBe(0.5);
+    expect(getPeriodBudgetFactor('all')).toBe(1);
+
+    expect(escapeCsvCell('LinkedIn, "Core"')).toBe('"LinkedIn, ""Core"""');
+
+    const repo = createSeedRepository();
+    const core = ['LinkedIn', 'Indeed', 'Naukri', 'Employee Referral'];
+    for (const ch of core) {
+      const budget = repo.sourceChannelBudgets.find((b) => b.source === ch);
+      expect(budget).toBeDefined();
+      expect(budget!.annualBudget).toBeGreaterThan(0);
+    }
   });
 });

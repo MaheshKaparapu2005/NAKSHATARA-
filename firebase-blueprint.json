@@ -1,0 +1,388 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Authenticated user profile document with strictly isolated contact PII.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "portal": {
+          "type": "string",
+          "enum": ["candidate", "hr", "admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "email", "portal", "createdAt", "updatedAt"]
+    },
+    "InterviewSummary": {
+      "title": "Interview Recording Summary",
+      "description": "Compact metadata and evaluation status for a recorded AI interview (no binary video stored in Firestore).",
+      "type": "object",
+      "properties": {
+        "recordingId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "candidateName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "jobTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "status": {
+          "type": "string",
+          "enum": ["in_progress", "completed", "analysis_pending", "analysis_completed", "archived"]
+        },
+        "overallScore": {
+          "type": "number",
+          "description": "Optional weighted score (0-100) only when analysis is completed."
+        },
+        "decision": {
+          "type": "string",
+          "enum": ["pending", "approve_next_round", "submit_to_client", "request_another_interview", "hold", "reject_documented"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["recordingId", "ownerUid", "candidateName", "jobTitle", "status", "decision", "createdAt", "updatedAt"]
+    },
+    "InterviewDecision": {
+      "title": "Interview HR Decision",
+      "description": "Documented human HR decision linked to a parent interview summary.",
+      "type": "object",
+      "properties": {
+        "decisionId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "recordingId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "reviewerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "decision": {
+          "type": "string",
+          "enum": ["approve_next_round", "submit_to_client", "request_another_interview", "hold", "reject_documented"]
+        },
+        "notes": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 1500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["decisionId", "recordingId", "reviewerUid", "decision", "notes", "createdAt"]
+    },
+    "PortalNotification": {
+      "title": "Portal Notification",
+      "description": "User-scoped notification emitted across portals when decisions or reports complete.",
+      "type": "object",
+      "properties": {
+        "notificationId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "recipientUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 600
+        },
+        "read": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["notificationId", "recipientUid", "title", "message", "read", "createdAt"]
+    },
+    "RubricTemplate": {
+      "title": "Client Scoring Rubric Template",
+      "description": "Reusable interview scoring weights template scoped by client or role.",
+      "type": "object",
+      "properties": {
+        "rubricId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "clientName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "technicalKnowledge": { "type": "number" },
+        "answerCorrectness": { "type": "number" },
+        "problemSolving": { "type": "number" },
+        "answerRelevance": { "type": "number" },
+        "answerCompleteness": { "type": "number" },
+        "communicationClarity": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "rubricId",
+        "ownerUid",
+        "name",
+        "technicalKnowledge",
+        "answerCorrectness",
+        "problemSolving",
+        "answerRelevance",
+        "answerCompleteness",
+        "communicationClarity",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ClientLinkSummary": {
+      "title": "Client Review Link Summary",
+      "description": "Metadata-only record for expiring redacted client shortlist links (never stores passcodes or candidate PII).",
+      "type": "object",
+      "properties": {
+        "linkId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "label": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "clientName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "candidateCount": { "type": "number" },
+        "passcodeProtected": { "type": "boolean" },
+        "revoked": { "type": "boolean" },
+        "expiresAt": { "type": "string", "minLength": 8, "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "linkId",
+        "ownerUid",
+        "label",
+        "clientName",
+        "candidateCount",
+        "passcodeProtected",
+        "revoked",
+        "expiresAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "JobSummary": {
+      "title": "Job Requisition Summary",
+      "description": "Compact metadata for an active or archived hiring requisition synced by HR/Admin.",
+      "type": "object",
+      "properties": {
+        "jobId": { "type": "string", "minLength": 4, "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "department": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "location": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "status": { "type": "string", "enum": ["draft", "open", "paused", "closed"] },
+        "skillCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["jobId", "ownerUid", "title", "department", "location", "status", "skillCount", "createdAt", "updatedAt"]
+    },
+    "CandidateSummary": {
+      "title": "Candidate Record Summary",
+      "description": "Owner- or Admin-isolated compact candidate profile metadata without raw resumes or internal notes.",
+      "type": "object",
+      "properties": {
+        "candidateId": { "type": "string", "minLength": 4, "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "headline": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "source": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "experienceYears": { "type": "number" },
+        "skillCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["candidateId", "ownerUid", "name", "headline", "source", "experienceYears", "skillCount", "createdAt", "updatedAt"]
+    },
+    "OfferSummary": {
+      "title": "Offer Status Summary",
+      "description": "Owner- or Admin-isolated compact offer status record (no signature image blobs).",
+      "type": "object",
+      "properties": {
+        "offerId": { "type": "string", "minLength": 4, "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "jobTitle": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "candidateName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "status": { "type": "string", "enum": ["draft", "pending_approval", "released", "accepted", "declined"] },
+        "currency": { "type": "string", "minLength": 3, "maxLength": 8 },
+        "annualCompensation": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["offerId", "ownerUid", "jobTitle", "candidateName", "status", "currency", "annualCompensation", "createdAt", "updatedAt"]
+    },
+    "PanelScorecardSummaryDoc": {
+      "title": "Panel Scorecard Summary",
+      "description": "Compact aggregated multi-interviewer scorecard summary synced by HR/Admin owners (no candidate contact PII).",
+      "type": "object",
+      "properties": {
+        "interviewId": { "type": "string", "minLength": 4, "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "candidateName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "jobTitle": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "weightedAverageScore": { "type": "number" },
+        "overallAverage": { "type": "number" },
+        "totalVotes": { "type": "number" },
+        "consensus": { "type": "string", "enum": ["consensus_hire", "consensus_hold", "consensus_no_hire", "split", "pending"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["interviewId", "ownerUid", "candidateName", "jobTitle", "weightedAverageScore", "overallAverage", "totalVotes", "consensus", "createdAt", "updatedAt"]
+    },
+    "PanelWeightsDoc": {
+      "title": "Panel Scorecard Rubric Weights",
+      "description": "Per-interview weighted rubric percentages summing to 100%, synced to Firestore.",
+      "type": "object",
+      "properties": {
+        "interviewId": { "type": "string", "minLength": 4, "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "technical": { "type": "number" },
+        "problemSolving": { "type": "number" },
+        "architecture": { "type": "number" },
+        "communication": { "type": "number" },
+        "roleAlignment": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["interviewId", "ownerUid", "technical", "problemSolving", "architecture", "communication", "roleAlignment", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profiles isolated strictly to owner or verified Admin."
+    },
+    "/interviews/{recordingId}": {
+      "schema": { "$ref": "#/entities/InterviewSummary" },
+      "description": "Compact interview metadata and evaluation state (no raw media bytes)."
+    },
+    "/interviews/{recordingId}/decisions/{decisionId}": {
+      "schema": { "$ref": "#/entities/InterviewDecision" },
+      "description": "Append-only human HR decision audit trail bound to parent interview."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/PortalNotification" },
+      "description": "Recipient-isolated real-time decision and report notifications."
+    },
+    "/rubrics/{rubricId}": {
+      "schema": { "$ref": "#/entities/RubricTemplate" },
+      "description": "Reusable scoring rubric weight templates owned by verified HR/Admin users."
+    },
+    "/clientLinks/{linkId}": {
+      "schema": { "$ref": "#/entities/ClientLinkSummary" },
+      "description": "Non-sensitive expiring client link audit metadata (no secrets or PII)."
+    },
+    "/jobs/{jobId}": {
+      "schema": { "$ref": "#/entities/JobSummary" },
+      "description": "Compact hiring requisition metadata owned by verified HR/Admin users."
+    },
+    "/candidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/CandidateSummary" },
+      "description": "Owner- or Admin-isolated compact candidate profile summaries."
+    },
+    "/offers/{offerId}": {
+      "schema": { "$ref": "#/entities/OfferSummary" },
+      "description": "Owner- or Admin-isolated compact offer status summaries (no binary signature blobs)."
+    },
+    "/panelScorecards/{interviewId}": {
+      "schema": { "$ref": "#/entities/PanelScorecardSummaryDoc" },
+      "description": "Owner- or Admin-isolated aggregated panel scorecard summaries (weighted score, votes, consensus)."
+    },
+    "/panelWeights/{interviewId}": {
+      "schema": { "$ref": "#/entities/PanelWeightsDoc" },
+      "description": "Owner- or Admin-isolated weighted rubric percentages summing to 100%."
+    }
+  }
+}

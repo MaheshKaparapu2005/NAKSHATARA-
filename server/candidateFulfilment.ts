@@ -234,3 +234,64 @@ export function parseCsvLine(line: string): string[] {
   out.push(current.trim());
   return out;
 }
+
+export const FOCUS_SOURCE_PLATFORMS: Candidate['source'][] = [
+  'LinkedIn',
+  'Indeed',
+  'Naukri',
+  'Employee Referral',
+];
+
+/**
+ * Normalizes historical and new source labels into the 10 canonical platforms
+ * so legacy candidate records aggregate accurately alongside multi-source intake.
+ */
+export function normalizeCandidateSource(
+  raw: string | undefined
+):
+  | 'LinkedIn'
+  | 'Indeed'
+  | 'Naukri'
+  | 'Company Career Website'
+  | 'Employee Referral'
+  | 'Direct HR'
+  | 'Campus Recruitment'
+  | 'Recruitment Agency'
+  | 'Walk-in'
+  | 'Other Authorised Source' {
+  const s = (raw || '').trim().toLowerCase();
+  if (s.includes('linkedin')) return 'LinkedIn';
+  if (s.includes('indeed')) return 'Indeed';
+  if (s.includes('naukri')) return 'Naukri';
+  if (s.includes('referral')) return 'Employee Referral';
+  if (s.includes('career')) return 'Company Career Website';
+  if (s.includes('direct')) return 'Direct HR';
+  if (s.includes('campus')) return 'Campus Recruitment';
+  if (s.includes('agency')) return 'Recruitment Agency';
+  if (s.includes('walk')) return 'Walk-in';
+  return 'Other Authorised Source';
+}
+
+export function getPeriodDays(period: '30d' | '90d' | '180d' | 'all'): number | null {
+  if (period === '30d') return 30;
+  if (period === '90d') return 90;
+  if (period === '180d') return 180;
+  return null;
+}
+
+/** Annual budget proration factor for the selected analytics timeframe */
+export function getPeriodBudgetFactor(period: '30d' | '90d' | '180d' | 'all'): number {
+  if (period === '30d') return 1 / 12;
+  if (period === '90d') return 0.25;
+  if (period === '180d') return 0.5;
+  return 1;
+}
+
+export function escapeCsvCell(value: string | number | boolean | null | undefined): string {
+  const str = value === null || value === undefined ? '' : String(value);
+  if (/[",\n\r]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+

@@ -47,7 +47,14 @@ export type Permission =
   | 'submissions:view'
   | 'submissions:manage'
   | 'submissions:approve'
-  | 'conversion:manage';
+  | 'conversion:manage'
+  | 'eligibility:view'
+  | 'eligibility:manage'
+  | 'compliance:review'
+  | 'vendors:view'
+  | 'vendors:manage'
+  | 'workforce:view'
+  | 'orchestrator:run';
 
 export interface Organisation {
   id: string;
@@ -414,6 +421,7 @@ export interface Interview {
   status: 'scheduled' | 'confirmed' | 'completed' | 'cancelled' | 'reschedule_requested';
   feedback?: string; // internal HR only
   rating?: number; // internal HR only
+  panelScorecards?: PanelScorecardEntry[]; // internal HR only
   createdAt: string;
 }
 
@@ -451,7 +459,25 @@ export interface Offer {
   location: string;
   status: 'draft' | 'pending_approval' | 'released' | 'accepted' | 'declined';
   approvedByName?: string;
-  onboardingChecklist: { id: string; item: string; completed: boolean }[];
+  letterText?: string;
+  signedByName?: string;
+  signedAt?: string;
+  signatureDataUrl?: string;
+  signatureHash?: string;
+  declinedReason?: string;
+  declinedAt?: string;
+  onboardingChecklist: {
+    id: string;
+    item: string;
+    completed: boolean;
+    owner?: 'hr' | 'candidate' | 'it';
+    dueDate?: string;
+    completedAt?: string;
+    completedBy?: string;
+  }[];
+  benchEmployeeId?: string;
+  benchEmployeeCode?: string;
+  transitionedToBenchAt?: string;
   createdAt: string;
 }
 
@@ -723,7 +749,10 @@ export type RealtimeEventType =
   | 'message:created'
   | 'typing:update'
   | 'pipeline:updated'
-  | 'activity:created';
+  | 'activity:created'
+  | 'proctor:update'
+  | 'proctor:violation'
+  | 'proctor:warning';
 
 export type OutreachRecipientStatus = 'queued' | 'sent' | 'opened' | 'replied' | 'bounced';
 
@@ -1175,7 +1204,79 @@ export interface CandidateEmployeeConversion {
   convertedAt: string;
 }
 
+export type SourceAnalyticsPeriod = '30d' | '90d' | '180d' | 'all';
+
+export interface SourceChannelBudget {
+  source: CandidateSourcePlatform;
+  /** Annualised budget baseline in INR; prorated by timeframe in analytics queries */
+  annualBudget: number;
+  costType: 'subscription' | 'pay_per_click' | 'referral_bonus' | 'agency_fee' | 'internal_ops';
+  /** Default gross margin / placement fee value per joined or selected hire when no client requirement billing rate is linked */
+  avgPlacementRevenue: number;
+  /** Target Cost Per Hire benchmark in INR */
+  targetCph: number;
+  notes: string;
+  updatedByName?: string;
+  updatedAt: string;
+}
+
+export interface SourceRoiRow {
+  source: CandidateSourcePlatform;
+  isFocusChannel: boolean;
+  applications: number;
+  screened: number;
+  shortlisted: number;
+  submissions: number;
+  interviews: number;
+  selected: number;
+  joined: number;
+  hiresCount: number;
+  conversionRate: number;
+  appToScreenRate: number;
+  screenToInterviewRate: number;
+  interviewToSelectRate: number;
+  selectToJoinRate: number;
+  offerAcceptanceRate: number;
+  avgMatchScore: number;
+  avgTimeToHireDays: number;
+  costType: SourceChannelBudget['costType'];
+  spend: number;
+  costPerApplication: number;
+  costPerQualified: number;
+  costPerHire: number;
+  targetCph: number;
+  attributedRevenue: number;
+  pipelineRevenue: number;
+  netValue: number;
+  roiPercent: number;
+  revenuePerCandidate: number;
+  performanceStatus: 'above_target' | 'on_track' | 'needs_review' | 'no_hires';
+}
+
+export interface SourceMonthlyTrendPoint {
+  month: string;
+  LinkedIn: number;
+  Indeed: number;
+  Naukri: number;
+  'Employee Referral': number;
+  Other: number;
+  totalApplications: number;
+  totalHires: number;
+  spend: number;
+  roiPercent: number;
+}
+
+export interface SourceAnalyticsInsight {
+  id: string;
+  kind: 'positive' | 'opportunity' | 'warning';
+  title: string;
+  detail: string;
+  source?: string;
+}
+
 export interface AcquisitionAnalytics {
+  period: SourceAnalyticsPeriod;
+  currency: string;
   kpis: {
     totalCandidates: number;
     totalReferrals: number;
@@ -1190,21 +1291,925 @@ export interface AcquisitionAnalytics {
     interviewToSelectionRatio: number;
     offerAcceptanceRate: number;
     avgTimeToHireDays: number;
+    totalSpend: number;
+    totalAttributedRevenue: number;
+    totalPipelineRevenue: number;
+    netReturnValue: number;
+    blendedRoiPercent: number;
+    blendedCostPerHire: number;
+    blendedCostPerApplication: number;
+    overallAppToHireRate: number;
+    topRoiSource: string;
+    topConversionSource: string;
+    lowestCphSource: string;
   };
-  sourceBreakdown: {
-    source: string;
-    applications: number;
-    screened: number;
-    shortlisted: number;
-    submissions: number;
-    interviews: number;
-    selected: number;
-    joined: number;
-    conversionRate: number;
-  }[];
+  sourceBreakdown: SourceRoiRow[];
+  monthlyTrend: SourceMonthlyTrendPoint[];
+  channelBudgets: SourceChannelBudget[];
+  insights: SourceAnalyticsInsight[];
   referralFunnel: { status: string; count: number }[];
   submissionStatusBreakdown: { status: string; count: number }[];
 }
 
+// ---------------------------------------------------------------------------
+// REAL-TIME ID VERIFICATION, PROCTORING, LOCKDOWN & ADAPTIVE AI INTERVIEWS
+// ---------------------------------------------------------------------------
 
+export type IdProofType =
+  | 'aadhaar_masked'
+  | 'passport'
+  | 'driving_license'
+  | 'pan_card'
+  | 'govt_employee_id'
+  | 'college_id';
+
+export type ProctorViolationType =
+  | 'tab_switch'
+  | 'window_blur'
+  | 'fullscreen_exit'
+  | 'no_face'
+  | 'multiple_faces'
+  | 'looking_away'
+  | 'phone_or_object_detected'
+  | 'copy_paste_attempt'
+  | 'right_click_attempt'
+  | 'shortcut_blocked'
+  | 'audio_anomaly'
+  | 'camera_blocked'
+  | 'face_mismatch'
+  | 'devtools_heuristic';
+
+export type ProctorSeverity = 'low' | 'medium' | 'high' | 'critical';
+
+export type ProctorSessionStatus =
+  | 'identity_pending'
+  | 'ready'
+  | 'live'
+  | 'paused_violation'
+  | 'completed'
+  | 'terminated_integrity'
+  | 'under_hr_review';
+
+export type AdaptiveDifficultyLevel = 'foundational' | 'standard' | 'senior' | 'staff';
+
+export interface IdVerificationRecord {
+  idType: IdProofType;
+  declaredIdNumberMasked: string;
+  extractedName?: string;
+  detectedIdType?: string;
+  maskedIdNumber?: string;
+  isValidIdDocument: boolean;
+  hasPortraitPhoto: boolean;
+  nameMatchesCandidate: boolean;
+  faceMatchConfidence: number; // 0-100
+  faceMatchVerdict: 'strong_match' | 'review_needed' | 'mismatch';
+  glareOrBlurScore: number; // 0-100 (higher = sharper)
+  tamperSignals: string[];
+  aiRecommendation: 'approved_for_entry' | 'hr_manual_review' | 'retake_required';
+  aiRationale: string;
+  verificationMode: 'gemini_vision' | 'manual_hr_review';
+  idCardThumbnailUrl?: string;
+  selfieThumbnailUrl?: string;
+  hrOverrideStatus: 'pending' | 'verified' | 'flagged' | 'rejected';
+  hrOverrideByName?: string;
+  hrOverrideNote?: string;
+  verifiedAt: string;
+}
+
+export interface LivenessCheckRecord {
+  passed: boolean;
+  centerHoldCompleted: boolean;
+  turnLeftCompleted: boolean;
+  turnRightCompleted: boolean;
+  blinkOrMotionCompleted: boolean;
+  livenessScore: number; // 0-100
+  completedAt: string;
+}
+
+export interface EnvironmentCheckRecord {
+  cameraOk: boolean;
+  micOk: boolean;
+  fullscreenReady: boolean;
+  lightingScore: number; // 0-100
+  noiseFloorLevel: number; // 0-100
+  singleScreenConfirmed: boolean;
+  checkedAt: string;
+}
+
+export interface ProctorTelemetrySnapshot {
+  faceCount: number;
+  gazeStatus: 'center' | 'left' | 'right' | 'down' | 'up' | 'off_frame';
+  headPoseScore: number; // 0-100
+  lightingScore: number; // 0-100
+  audioLevel: number; // 0-100
+  cameraBlocked: boolean;
+  fullscreenActive: boolean;
+  windowFocused: boolean;
+  trackerMode: 'native_face_detector' | 'cv_hybrid';
+  timestamp: string;
+}
+
+export interface ProctorViolationEvent {
+  id: string;
+  sessionId: string;
+  type: ProctorViolationType;
+  severity: ProctorSeverity;
+  description: string;
+  strikeCountAfter: number;
+  trustScoreAfter: number;
+  telemetry?: Partial<ProctorTelemetrySnapshot>;
+  snapshotDataUrl?: string;
+  timestamp: string;
+}
+
+export interface ProctorLiveWarning {
+  id: string;
+  sessionId: string;
+  senderUserId: string;
+  senderName: string;
+  message: string;
+  acknowledged: boolean;
+  createdAt: string;
+}
+
+export interface ProctorFrameAuditResult {
+  faceCount: number;
+  suspiciousObjects: string[];
+  spoofRisk: 'low' | 'medium' | 'high';
+  attentionStatus: 'focused' | 'looking_away' | 'absent' | 'obstructed';
+  flagged: boolean;
+  summary: string;
+  auditedAt: string;
+}
+
+export interface ProctoredInterviewTurn {
+  turnNumber: number;
+  question: string;
+  focusArea: string;
+  difficulty: AdaptiveDifficultyLevel;
+  candidateAnswer?: string;
+  transcriptSource?: 'web_speech' | 'typed';
+  elapsedSeconds?: number;
+  trustScoreAtTurn?: number;
+  aiScore?: number; // 0-100
+  technicalDepthScore?: number;
+  communicationScore?: number;
+  evidenceNote?: string;
+  askedAt: string;
+  answeredAt?: string;
+}
+
+export interface ProctoredCodeChallenge {
+  prompt: string;
+  starterCode: string;
+  language: 'typescript' | 'python' | 'javascript' | 'sql' | 'pseudocode';
+  submission?: string;
+  aiScore?: number;
+  correctnessSummary?: string;
+  complexityNote?: string;
+  edgeCasesMissed?: string[];
+  submittedAt?: string;
+}
+
+export interface ProctoredAiSummaryReport {
+  overallReadinessScore: number;
+  integrityVerdict: 'high_trust' | 'moderate_review' | 'flagged_high_risk';
+  hireSignal: 'strong_hire_signal' | 'hire_signal' | 'developing' | 'needs_practice';
+  executiveSummary: string;
+  integrityNarrative: string;
+  competencies: { label: string; score: number; observation: string }[];
+  strengths: string[];
+  concerns: string[];
+  recommendedFollowUpQuestions: string[];
+  generatedAt: string;
+}
+
+export interface ProctoredInterviewSession {
+  id: string;
+  organisationId: string;
+  interviewId?: string;
+  jobId?: string;
+  jobTitle: string;
+  candidateId: string;
+  candidateName: string;
+  candidateEmail: string;
+  sessionCode: string;
+  status: ProctorSessionStatus;
+  lockdownMode: boolean;
+  adaptiveDifficulty: AdaptiveDifficultyLevel;
+  totalQuestions: number;
+  maxStrikes: number;
+  strikeCount: number;
+  trustScore: number;
+  consentAccepted: boolean;
+  consentAcceptedAt?: string;
+  idVerification?: IdVerificationRecord;
+  livenessCheck?: LivenessCheckRecord;
+  environmentCheck?: EnvironmentCheckRecord;
+  liveTelemetry?: ProctorTelemetrySnapshot;
+  lastFrameAudit?: ProctorFrameAuditResult;
+  frameAuditCount: number;
+  turns: ProctoredInterviewTurn[];
+  codeChallenge?: ProctoredCodeChallenge;
+  violations: ProctorViolationEvent[];
+  liveWarnings: ProctorLiveWarning[];
+  aiSummaryReport?: ProctoredAiSummaryReport;
+  hrReviewDecision?: 'approved' | 'flag_manual_review' | 'retest_required';
+  hrReviewNote?: string;
+  hrReviewedByName?: string;
+  hrReviewedAt?: string;
+  startedAt?: string;
+  completedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// ---------------------------------------------------------------------------
+// GLOBAL ECOSYSTEM: ELIGIBILITY, IMMIGRATION, CLIENT POLICIES,
+// VENDORS, WORKFORCE INTELLIGENCE & MULTI-AGENT ORCHESTRATION
+// ---------------------------------------------------------------------------
+
+export type VisaCategory =
+  | 'H-1B'
+  | 'L-1A'
+  | 'L-1B'
+  | 'Green Card / Permanent Resident'
+  | 'U.S. Citizen'
+  | 'F-1 OPT'
+  | 'STEM OPT'
+  | 'H-4 EAD'
+  | 'TN'
+  | 'EU Blue Card'
+  | 'UK Skilled Worker'
+  | 'Other';
+
+export type WorkAuthorizationStatus =
+  | 'authorized_unrestricted'
+  | 'authorized_employer_specific'
+  | 'authorized_time_limited'
+  | 'pending_renewal'
+  | 'requires_sponsorship'
+  | 'not_authorized';
+
+export type EligibilityStatus =
+  | 'verified'
+  | 'pending'
+  | 'review_required'
+  | 'not_verified'
+  | 'not_eligible_after_review';
+
+export interface ClientPolicyRecord {
+  id: string;
+  clientId: string;
+  clientName: string;
+  country: string;
+  jurisdiction: string;
+  policyTitle: string;
+  effectiveDate: string;
+  reviewAgeThresholdMin?: number;
+  reviewAgeThresholdMax?: number;
+  workAuthorizationRequired: VisaCategory[];
+  sponsorshipAvailable: boolean;
+  backgroundCheckLevel: 'standard' | 'enhanced' | 'financial_regulatory' | 'government_clearance';
+  complianceStatus: 'active' | 'escalated_legal_review' | 'archived';
+  conflictFlags: string[];
+  policyNotes: string;
+  reviewerNotes?: string;
+  reviewedByName?: string;
+  reviewedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EligibilityDocumentItem {
+  id: string;
+  docType: string;
+  fileName: string;
+  maskedReference: string;
+  version: number;
+  expiresOn?: string;
+  verificationStatus: 'pending' | 'verified' | 'expired' | 'rejected';
+  uploadedByName: string;
+  uploadedAt: string;
+}
+
+export interface ImmigrationAccessLog {
+  id: string;
+  visaRecordId: string;
+  actorUserId: string;
+  actorName: string;
+  action: 'viewed' | 'updated' | 'verified' | 'exported' | 'document_uploaded' | 'ai_extracted';
+  reason: string;
+  accessedAt: string;
+}
+
+export interface VisaWorkAuthRecord {
+  id: string;
+  candidateId: string;
+  candidateName: string;
+  candidateEmail: string;
+  dobConsented: boolean;
+  dateOfBirth?: string; // ISO YYYY-MM-DD (only when consented)
+  computedAge?: number;
+  nationality?: string;
+  countryOfEmployment: string;
+  visaCategory: VisaCategory;
+  workAuthorizationStatus: WorkAuthorizationStatus;
+  currentEmployerSponsored: boolean;
+  employerTransferRequired: boolean;
+  futureSponsorshipRequired: boolean;
+  expirationDate?: string; // ISO YYYY-MM-DD
+  maskedDocumentNumber: string;
+  eligibilityStatus: EligibilityStatus;
+  ruleFlags: string[];
+  daysUntilExpiry?: number;
+  reviewerComments?: string;
+  reviewedByName?: string;
+  reviewedAt?: string;
+  documents: EligibilityDocumentItem[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EligibilityExtractionResult {
+  detectedVisaCategory: string;
+  detectedCountry: string;
+  detectedExpiryDate?: string;
+  detectedEmployerBound: boolean;
+  detectedReferenceMasked: string;
+  inconsistencies: string[];
+  recommendedReviewAction: string;
+  confidenceNote: string;
+  disclaimer: string;
+}
+
+export interface VendorRecord {
+  id: string;
+  organisationId: string;
+  name: string;
+  country: string;
+  primaryContactName: string;
+  primaryContactEmail: string;
+  specializations: string[];
+  status: 'active' | 'probation' | 'inactive';
+  msaNumber: string;
+  msaExpiresOn?: string;
+  avgResponseHours: number;
+  commissionRatePct: number;
+  clientIds: string[];
+  aiPerformanceSummary?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VendorSubmissionRecord {
+  id: string;
+  vendorId: string;
+  vendorName: string;
+  requirementId: string;
+  requirementTitle: string;
+  candidateName: string;
+  candidateEmail: string;
+  candidatePhone?: string;
+  skills: string[];
+  experienceYears: number;
+  billRateHourly: number;
+  currency: string;
+  duplicateMatchCandidateId?: string;
+  duplicateMatchName?: string;
+  qualityScore: number;
+  status: 'submitted' | 'duplicate_flagged' | 'shortlisted' | 'rejected' | 'placed';
+  submittedAt: string;
+}
+
+export interface WorkforceEngagementSignal {
+  id: string;
+  employeeId: string;
+  employeeName: string;
+  roleTitle: string;
+  consented: boolean;
+  engagementScore: number; // 0-100
+  workloadIndex: number; // 0-100
+  benchDays: number;
+  feedbackSummary: string;
+  retentionRisk: 'low' | 'moderate' | 'elevated';
+  recommendedAction: string;
+  recordedAt: string;
+}
+
+export interface RequirementAiExtraction {
+  title: string;
+  mandatorySkills: string[];
+  optionalSkills: string[];
+  minExperienceYears: number;
+  educationLevel: string;
+  location: string;
+  workMode: 'Remote' | 'Hybrid' | 'Onsite';
+  employmentType: string;
+  salaryRangeAndCurrency: string;
+  sponsorshipSummary: string;
+  structuredDescription: string;
+  missingInformation: string[];
+  screeningCriteria: string[];
+  sourcingStrategies: string[];
+  policyReviewFlags: string[];
+}
+
+export interface EcosystemAgentDefinition {
+  id: string;
+  name: string;
+  category: 'Acquisition' | 'Compliance' | 'Interview' | 'Delivery' | 'Workforce' | 'Governance';
+  responsibility: string;
+  inputSchema: string;
+  outputSchema: string;
+  requiresHumanApproval: boolean;
+  status: 'active' | 'idle' | 'paused';
+  totalRuns: number;
+  lastRunAt?: string;
+}
+
+export interface AgentOrchestrationStep {
+  agentId: string;
+  agentName: string;
+  status: 'pending' | 'running' | 'completed' | 'awaiting_approval' | 'failed' | 'skipped';
+  inputSummary: string;
+  outputSummary?: string;
+  latencyMs?: number;
+  retries: number;
+  executedAt?: string;
+}
+
+export interface AgentOrchestrationMessage {
+  id: string;
+  fromAgentId: string;
+  toAgentId: string;
+  type: 'handoff' | 'validation_alert' | 'approval_request' | 'human_decision';
+  payload: string;
+  timestamp: string;
+}
+
+export interface AgentOrchestrationRun {
+  id: string;
+  workflowName: string;
+  targetType: 'client_requirement' | 'candidate' | 'vendor';
+  targetId: string;
+  targetLabel: string;
+  status: 'running' | 'awaiting_human_approval' | 'completed' | 'failed';
+  initiatedByName: string;
+  steps: AgentOrchestrationStep[];
+  messages: AgentOrchestrationMessage[];
+  humanApprovalNote?: string;
+  approvedByName?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// ---------------------------------------------------------------------------
+// AI INTERVIEW RECORDING, VIDEO INTELLIGENCE & PERFORMANCE ANALYTICS
+// ---------------------------------------------------------------------------
+
+export type RecordingCompletionStatus =
+  | 'scheduled'
+  | 'in_progress'
+  | 'completed'
+  | 'partially_completed'
+  | 'interrupted'
+  | 'recording_failed'
+  | 'upload_pending'
+  | 'transcription_pending'
+  | 'analysis_pending'
+  | 'analysis_completed';
+
+export type RecordingStageStatus = 'pending' | 'running' | 'completed' | 'failed' | 'skipped';
+
+export interface ScoringWeightsConfig {
+  technicalKnowledge: number;
+  answerCorrectness: number;
+  problemSolving: number;
+  answerRelevance: number;
+  answerCompleteness: number;
+  communicationClarity: number;
+}
+
+export interface RecordingQuestionPrompt {
+  questionNumber: number;
+  category: string;
+  difficulty: 'foundational' | 'standard' | 'senior' | 'architect';
+  question: string;
+  expectedCriteria: string[];
+  startSec: number;
+  endSec?: number;
+  candidateTypedNotes?: string;
+  answeredAt?: string;
+}
+
+export interface TranscriptSegmentItem {
+  id: string;
+  speaker: 'interviewer' | 'candidate' | 'system';
+  questionNumber?: number;
+  startSec: number;
+  endSec: number;
+  text: string;
+  uncertain?: boolean;
+}
+
+export interface InterviewTranscriptRecord {
+  language: string;
+  originalTranscript: string;
+  correctedTranscript?: string;
+  correctedByName?: string;
+  correctedAt?: string;
+  confidenceLabel: 'high' | 'medium' | 'uncertain' | 'pending' | 'failed';
+  errorMessage?: string;
+  segments: TranscriptSegmentItem[];
+}
+
+export interface QuestionEvaluationItem {
+  questionNumber: number;
+  category: string;
+  difficulty: string;
+  originalQuestion: string;
+  expectedCriteria: string[];
+  candidateTranscript: string;
+  startSec: number;
+  endSec: number;
+  scores: {
+    relevance: number;
+    correctness: number;
+    understanding: number;
+    completeness: number;
+    problemSolving: number;
+    practical: number;
+    communication: number;
+  };
+  totalScore: number;
+  feedback: string;
+  strengths: string[];
+  missingConcepts: string[];
+  suggestedAnswer: string;
+  improvementSuggestions: string[];
+}
+
+export interface CandidatePerformanceBreakdown {
+  overallScore: number;
+  technicalScore: number;
+  correctnessScore: number;
+  problemSolvingScore: number;
+  relevanceScore: number;
+  completenessScore: number;
+  communicationScore: number;
+  weightsUsed: ScoringWeightsConfig;
+  executiveSummary: string;
+  strengths: string[];
+  weaknesses: string[];
+  evidenceNote: string;
+  evaluatedAt: string;
+}
+
+export interface VideoQualityMetadata {
+  available: boolean;
+  containerFormat?: string;
+  videoCodec?: string;
+  width?: number;
+  height?: number;
+  fps?: number;
+  bitrateKbps?: number;
+  transcodedToMp4: boolean;
+  integrityVerified: boolean;
+  missingSegmentsCount: number;
+  interruptionsCount: number;
+  qualityLabel: 'good' | 'fair' | 'degraded' | 'unavailable';
+}
+
+export interface AudioQualityMetadata {
+  available: boolean;
+  audioCodec?: string;
+  sampleRateHz?: number;
+  channels?: number;
+  audibilityLabel: 'clear' | 'low' | 'noisy' | 'unavailable';
+  backgroundNoiseLabel: 'low' | 'moderate' | 'high' | 'unknown';
+  transcriptionQualityLabel: 'high' | 'uncertain' | 'pending' | 'failed';
+}
+
+export interface InterviewTimelineEventItem {
+  id: string;
+  eventType: string;
+  label: string;
+  timestampSec: number;
+  occurredAt: string;
+}
+
+export interface ProcessingJobStage {
+  stage:
+    | 'finalize_recording'
+    | 'verify_integrity'
+    | 'transcode_mp4'
+    | 'store_securely'
+    | 'extract_audio'
+    | 'transcribe_audio'
+    | 'segment_qa'
+    | 'evaluate_answers'
+    | 'compute_scores'
+    | 'generate_summary';
+  label: string;
+  status: RecordingStageStatus;
+  detail: string;
+  attempts: number;
+  updatedAt: string;
+}
+
+export interface InterviewHrReviewRecord {
+  reviewerUserId: string;
+  reviewerName: string;
+  decision:
+    | 'approve_next_round'
+    | 'request_another_interview'
+    | 'hold'
+    | 'reject_documented'
+    | 'submit_to_client';
+  notes: string;
+  additionalEvaluation?: string;
+  reviewedAt: string;
+}
+
+export interface RecordingAccessLogItem {
+  id: string;
+  actorUserId: string;
+  actorName: string;
+  action:
+    | 'play_token_issued'
+    | 'streamed'
+    | 'downloaded'
+    | 'report_exported'
+    | 'transcript_edited'
+    | 'reviewed'
+    | 'retried'
+    | 'deleted';
+  reason: string;
+  accessedAt: string;
+}
+
+export interface InterviewRecordingRecord {
+  id: string;
+  organisationId: string;
+  interviewId?: string;
+  candidateId: string;
+  candidateName: string;
+  candidateEmail: string;
+  jobRequirementId?: string;
+  jobTitle: string;
+  clientId?: string;
+  clientName?: string;
+  interviewType: string;
+  language?: string;
+  consentGranted: boolean;
+  consentGrantedAt: string;
+  recordingFormat: 'mp4' | 'webm' | 'unknown';
+  storageAvailable: boolean;
+  fileSizeBytes: number;
+  sha256Checksum?: string;
+  videoDurationSec: number;
+  chunkCount: number;
+  expectedChunks: number;
+  mimeTypeReceived: string;
+  recordingStartTime: string;
+  recordingEndTime?: string;
+  uploadStatus: 'recording' | 'uploading' | 'completed' | 'failed' | 'deleted';
+  processingStatus: RecordingStageStatus;
+  transcriptionStatus: RecordingStageStatus;
+  aiAnalysisStatus: RecordingStageStatus;
+  completionStatus: RecordingCompletionStatus;
+  lastError?: string;
+  questions: RecordingQuestionPrompt[];
+  codeSubmission?: {
+    language: 'typescript' | 'python' | 'javascript' | 'sql';
+    prompt: string;
+    code: string;
+    submittedAt: string;
+  };
+  bookmarks?: RecordingBookmarkItem[];
+  videoMetadata?: VideoQualityMetadata;
+  audioMetadata?: AudioQualityMetadata;
+  transcript?: InterviewTranscriptRecord;
+  questionEvaluations: QuestionEvaluationItem[];
+  performanceScore?: CandidatePerformanceBreakdown;
+  timelineEvents: InterviewTimelineEventItem[];
+  processingJobs: ProcessingJobStage[];
+  hrReview?: InterviewHrReviewRecord;
+  accessLogs: RecordingAccessLogItem[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RecordingBookmarkItem {
+  id: string;
+  timestampSec: number;
+  label: string;
+  category: 'strength' | 'concern' | 'follow_up' | 'highlight';
+  createdByName: string;
+  createdAt: string;
+}
+
+export interface RubricTemplateRecord {
+  id: string;
+  name: string;
+  clientName?: string;
+  description?: string;
+  weights: ScoringWeightsConfig;
+  createdByName: string;
+  createdAt: string;
+}
+
+export interface ClientReviewFeedbackItem {
+  id: string;
+  recordingId: string;
+  candidateRef: string;
+  response: 'interested' | 'request_interview' | 'pass';
+  note?: string;
+  reviewerName: string;
+  submittedAt: string;
+}
+
+export interface ClientReviewLinkRecord {
+  id: string;
+  tokenId: string;
+  label: string;
+  clientName: string;
+  recordingIds: string[];
+  createdByName: string;
+  createdAt: string;
+  expiresAt: string;
+  revoked: boolean;
+  passcodeHash?: string;
+  passcodeProtected?: boolean;
+  feedback: ClientReviewFeedbackItem[];
+}
+
+export interface CandidateCoachingSummary {
+  recordingId: string;
+  jobTitle: string;
+  interviewType: string;
+  status: 'processing' | 'ready' | 'unavailable';
+  summaryMessage: string;
+  strengths: string[];
+  growthAreas: string[];
+  questionTips: Array<{
+    questionNumber: number;
+    category: string;
+    question: string;
+    strengthHighlights: string[];
+    coachingTips: string[];
+  }>;
+  fairnessNote: string;
+}
+
+export type HiringVote = 'strong_hire' | 'hire' | 'hold' | 'no_hire';
+
+export interface PanelScorecardRatings {
+  technical: number;
+  problemSolving: number;
+  architecture: number;
+  communication: number;
+  roleAlignment: number;
+}
+
+export interface PanelScorecardEntry {
+  id: string;
+  interviewerId: string;
+  interviewerName: string;
+  interviewerTitle: string;
+  ratings: PanelScorecardRatings;
+  averageRating: number;
+  weightedScore?: number; // 0-100 score using active rubric weights
+  recommendation: HiringVote;
+  strengths: string;
+  concerns: string;
+  submittedAt: string;
+}
+
+export interface PanelScorecardSummary {
+  interviewId: string;
+  entries: PanelScorecardEntry[];
+  totalVotes: number;
+  overallAverage: number;
+  weightedAverageScore?: number; // 0-100 committee weighted score
+  weightsUsed?: PanelScorecardRatings;
+  dimensionAverages: PanelScorecardRatings;
+  voteCounts: Record<HiringVote, number>;
+  consensus: 'consensus_hire' | 'consensus_hold' | 'consensus_no_hire' | 'split' | 'pending';
+}
+
+export interface StageSlaAlert {
+  applicationId: string;
+  candidateId: string;
+  candidateName: string;
+  candidateEmail: string;
+  jobId: string;
+  jobTitle: string;
+  department: string;
+  stage: ApplicationStage;
+  daysInStage: number;
+  thresholdDays: number;
+  severity: 'overdue' | 'warning';
+  suggestedNudge: string;
+  updatedAt: string;
+}
+
+export interface BulkImportCandidateRow {
+  rowNumber: number;
+  name: string;
+  email: string;
+  phone: string;
+  location: string;
+  headline: string;
+  source: string;
+  totalExperienceYears: number;
+  educationLevel: string;
+  skills: string[];
+  status: 'new' | 'duplicate' | 'invalid';
+  existingCandidateId?: string;
+  existingCandidateName?: string;
+  reason?: string;
+}
+
+export interface BulkImportResult {
+  mode: 'preview' | 'commit';
+  duplicateStrategy: 'skip' | 'merge';
+  totalRows: number;
+  newCount: number;
+  duplicateCount: number;
+  invalidCount: number;
+  createdCount: number;
+  mergedCount: number;
+  skippedCount: number;
+  rows: BulkImportCandidateRow[];
+}
+
+export interface ResumeCoachResult {
+  jobId: string;
+  jobTitle: string;
+  atsScore: number;
+  readinessLabel: 'Strong Match' | 'Competitive' | 'Needs Tailoring';
+  matchedSkills: string[];
+  missingSkills: string[];
+  matchedKeywords: string[];
+  recommendedBullets: string[];
+  checklist: Array<{ id: string; label: string; passed: boolean; tip: string }>;
+  summary: string;
+}
+
+export interface PanelComment {
+  id: string;
+  interviewId: string;
+  authorId: string;
+  authorName: string;
+  authorTitle: string;
+  body: string;
+  mentions: string[];
+  createdAt: string;
+}
+
+export interface InterviewerNudgeRecord {
+  id: string;
+  interviewId: string;
+  interviewerName: string;
+  sentByName: string;
+  message: string;
+  sentAt: string;
+}
+
+export type QuestionDifficulty = 'easy' | 'medium' | 'hard';
+export type QuestionCategory = 'technical' | 'system_design' | 'problem_solving' | 'behavioral' | 'role_fit';
+
+export interface QuestionBankItem {
+  id: string;
+  prompt: string;
+  category: QuestionCategory;
+  difficulty: QuestionDifficulty;
+  roleTags: string[];
+  expectedSignals: string;
+  createdByName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OfferScorecardLink {
+  applicationId: string;
+  candidateId: string;
+  interviewId: string;
+  weightedScore: number;
+  overallAverage: number;
+  totalVotes: number;
+  consensus: PanelScorecardSummary['consensus'];
+}
+
+export interface OnboardingProgressSummary {
+  total: number;
+  completed: number;
+  percent: number;
+  readyForBench: boolean;
+  pendingCandidate: number;
+  pendingHr: number;
+  pendingIt: number;
+}
 

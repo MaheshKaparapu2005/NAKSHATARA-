@@ -1,17 +1,50 @@
 import dotenv from 'dotenv';
 dotenv.config();
 
+import crypto from 'node:crypto';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { z } from 'zod';
 import { createSeedRepository, ALL_ADMIN_PERMISSIONS, FULL_HR_PERMISSIONS } from './server/repositories/store.ts';
+import { createEcosystemRouter } from './server/ecosystemRoutes.ts';
+import { createRecordingRouter } from './server/recordingRoutes.ts';
+import { buildSafeOfferPdfFilename, generateOfferLetterPdf } from './server/offerLetterPdf.ts';
+import { generateSignedScorecardAuditPdf } from './server/scorecardAuditPdf.ts';
+import {
+  aggregatePanelVotes,
+  buildExecutiveDigestCsv,
+  buildExecutiveDigestPdfBuffer,
+  computeWeightedScorecardScore,
+  DEFAULT_SCORECARD_WEIGHTS,
+  DEFAULT_STAGE_SLA_DAYS,
+  evaluateStageSlaAlerts,
+  mergeCandidateRecord,
+  parseCandidatesCsv,
+  scoreResumeAgainstJob,
+} from './server/round4.ts';
+import {
+  buildCandidateComparisonRows,
+  computeOnboardingProgress,
+  createSeedQuestionBank,
+  detectPendingInterviewers,
+  extractMentions,
+  filterQuestionBank,
+  suggestCompBandFromScore,
+} from './server/round5.ts';
+import type {
+  InterviewerNudgeRecord,
+  OfferScorecardLink,
+  PanelComment,
+  QuestionBankItem,
+} from './shared/types.ts';
 import {
   canApproveAdminProvisioning,
   createAuthMiddleware,
   DEFAULT_SESSION_TTL_MS,
   generateOtp,
   generateToken,
+  hasPermission,
   hashPassword,
   LOCKOUT_DURATION_MS,
   LOCKOUT_THRESHOLD,
@@ -26,7 +59,12 @@ import { computeDeterministicMatch, EXCLUDED_PROTECTED_CHARACTERISTICS } from '.
 import { calculateBenchAgingDays, matchBenchEmployeesToRequirement } from './server/benchMatching.ts';
 import {
   detectDuplicateCandidates,
+  escapeCsvCell,
+  FOCUS_SOURCE_PLATFORMS,
+  getPeriodBudgetFactor,
+  getPeriodDays,
   matchExternalCandidatesToRequirement,
+  normalizeCandidateSource,
   parseCsvLine,
   toEmployeeReferralSafeView,
 } from './server/candidateFulfilment.ts';
@@ -34,21 +72,36 @@ import { createATSConnector } from './server/ats/connector.ts';
 import {
   analyzeInterviewTurnEmotion,
   analyzeLiveCopilotSegment,
+  analyzeProctorFrameWithGemini,
   draftOutreachTemplateWithGemini,
+  evaluateProctoredCodeWithGemini,
   evaluateVideoPracticeAnswer,
+  generateAdaptiveProctoredQuestion,
   generateCandidateSkillRoadmap,
+  generateCodingChallengeForRole,
   generateComparisonBrief,
   generateJobDescriptionDraft,
   generateMockInterviewQuestion,
   generateOfferLetterDraft,
+  generateProctoredSessionReport,
   generateRecruiterFeedbackReport,
   parseResumeWithGemini,
   runCandidateCareerAssistant,
   scanJobDescriptionForBias,
+  scoreProctoredAnswer,
   summarizeDeterministicMatch,
   synthesizeInterviewerSpeech,
   transcribeInterviewAudio,
+  verifyIdProofAndFaceWithGemini,
 } from './server/gemini.ts';
+import {
+  computeNextDifficulty,
+  computeUpdatedTrustScore,
+  generateSessionCode,
+  maskIdNumber,
+  parseDataUrlImage,
+  VIOLATION_POLICY,
+} from './server/proctoring.ts';
 import { realtimeHub } from './server/realtime.ts';
 import type {
   AcquisitionAnalytics,
@@ -76,9 +129,16 @@ import type {
   OutreachRecipient,
   OutreachTemplate,
   PortalType,
+  ProctoredInterviewSession,
+  ProctorViolationEvent,
   PublicUser,
   ReferralStatus,
   Resume,
+  SourceAnalyticsInsight,
+  SourceAnalyticsPeriod,
+  SourceChannelBudget,
+  SourceMonthlyTrendPoint,
+  SourceRoiRow,
   User,
 } from './shared/types.ts';
 
@@ -87,7 +147,7 @@ const __dirname = path.dirname(__filename);
 
 const repo = createSeedRepository();
 const app = express();
-app.use(express.json({ limit: '5mb' }));
+app.use(express.json({ limit: '18mb' }));
 app.disable('x-powered-by');
 
 function addAudit(
@@ -1770,6 +1830,839 @@ app.post('/api/hr/interviews/:id/scorecard', requireAuth, requirePortal('hr'), r
   res.json({ interview, rating: avgRating });
 });
 
+// Multi-interviewer Panel Scorecards, Custom Weights & Hiring Committee Consensus
+const panelWeightsByInterviewId = new Map<string, { technical: number; problemSolving: number; architecture: number; communication: number; roleAlignment: number }>();
+
+const scorecardWeightsSchema = z.object({
+  technical: z.number().min(0).max(100),
+  problemSolving: z.number().min(0).max(100),
+  architecture: z.number().min(0).max(100),
+  communication: z.number().min(0).max(100),
+  roleAlignment: z.number().min(0).max(100),
+}).refine(
+  (w) => w.technical + w.problemSolving + w.architecture + w.communication + w.roleAlignment === 100,
+  { message: 'Scorecard dimension weights must sum to exactly 100%.' }
+);
+
+app.get('/api/hr/scorecards/board', requireAuth, requirePortal('hr', 'admin'), (_req, res) => {
+  const items = repo.interviews.map((iv) => {
+    const weights = panelWeightsByInterviewId.get(iv.id) || DEFAULT_SCORECARD_WEIGHTS;
+    const summary = aggregatePanelVotes(iv.id, iv.panelScorecards || [], weights);
+    return {
+      interview: iv,
+      summary,
+      weights,
+    };
+  });
+  res.json({
+    items,
+    defaultWeights: DEFAULT_SCORECARD_WEIGHTS,
+    stats: {
+      totalInterviews: items.length,
+      withVotes: items.filter((i) => i.summary.totalVotes > 0).length,
+      consensusHire: items.filter((i) => i.summary.consensus === 'consensus_hire').length,
+      splitPanels: items.filter((i) => i.summary.consensus === 'split').length,
+      pendingVotes: items.filter((i) => i.summary.consensus === 'pending').length,
+    },
+  });
+});
+
+app.put('/api/hr/interviews/:id/panel-weights', requireAuth, requirePortal('hr', 'admin'), requirePermission('interviews:manage'), (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const parsed = scorecardWeightsSchema.safeParse(req.body?.weights ?? req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Weights must sum to 100%.' });
+    return;
+  }
+  const interview = repo.interviews.find((iv) => iv.id === req.params.id);
+  if (!interview) {
+    res.status(404).json({ error: 'Interview not found.' });
+    return;
+  }
+  panelWeightsByInterviewId.set(interview.id, parsed.data);
+  const summary = aggregatePanelVotes(interview.id, interview.panelScorecards || [], parsed.data);
+  addAudit(
+    { id: authed.user.id, name: authed.user.name, portal: authed.user.portal },
+    'interview.panel_weights.updated',
+    'Interview',
+    interview.id,
+    `Updated rubric weights for ${interview.candidateName} (${summary.weightedAverageScore ?? 0}/100 weighted)`
+  );
+  res.json({ weights: parsed.data, summary });
+});
+
+app.get('/api/hr/interviews/:id/panel-scorecards', requireAuth, requirePortal('hr', 'admin'), (req, res) => {
+  const interview = repo.interviews.find((iv) => iv.id === req.params.id);
+  if (!interview) {
+    res.status(404).json({ error: 'Interview not found.' });
+    return;
+  }
+  const weights = panelWeightsByInterviewId.get(interview.id) || DEFAULT_SCORECARD_WEIGHTS;
+  const summary = aggregatePanelVotes(interview.id, interview.panelScorecards || [], weights);
+  res.json({ summary, interview, weights });
+});
+
+app.post('/api/hr/interviews/:id/panel-scorecards', requireAuth, requirePortal('hr', 'admin'), requirePermission('interviews:manage'), (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const schema = z.object({
+    interviewerName: z.string().min(2).max(120).optional(),
+    interviewerTitle: z.string().min(2).max(120).optional(),
+    ratings: z.object({
+      technical: z.number().min(1).max(5),
+      problemSolving: z.number().min(1).max(5),
+      architecture: z.number().min(1).max(5),
+      communication: z.number().min(1).max(5),
+      roleAlignment: z.number().min(1).max(5),
+    }),
+    weights: scorecardWeightsSchema.optional(),
+    recommendation: z.enum(['strong_hire', 'hire', 'hold', 'no_hire']),
+    strengths: z.string().min(4).max(1200),
+    concerns: z.string().max(1200).optional().default(''),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Complete all panel scorecard ratings and feedback.' });
+    return;
+  }
+  const interview = repo.interviews.find((iv) => iv.id === req.params.id);
+  if (!interview) {
+    res.status(404).json({ error: 'Interview not found.' });
+    return;
+  }
+
+  if (parsed.data.weights) {
+    panelWeightsByInterviewId.set(interview.id, parsed.data.weights);
+  }
+  const activeWeights = panelWeightsByInterviewId.get(interview.id) || DEFAULT_SCORECARD_WEIGHTS;
+
+  const vals = Object.values(parsed.data.ratings);
+  const averageRating = Number((vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(1));
+  const weightedScore = computeWeightedScorecardScore(parsed.data.ratings, activeWeights);
+  const reviewerName = parsed.data.interviewerName?.trim() || authed.user.name;
+  const reviewerTitle = parsed.data.interviewerTitle?.trim() || authed.user.title || 'Interviewer';
+  const entryKey = parsed.data.interviewerName ? `${authed.user.id}:${reviewerName.toLowerCase()}` : authed.user.id;
+
+  if (!interview.panelScorecards) interview.panelScorecards = [];
+  const existingIdx = interview.panelScorecards.findIndex((e) => e.interviewerId === entryKey);
+  const entry = {
+    id: existingIdx >= 0 ? interview.panelScorecards[existingIdx].id : `ps_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    interviewerId: entryKey,
+    interviewerName: reviewerName,
+    interviewerTitle: reviewerTitle,
+    ratings: parsed.data.ratings,
+    averageRating,
+    weightedScore,
+    recommendation: parsed.data.recommendation,
+    strengths: parsed.data.strengths.trim(),
+    concerns: (parsed.data.concerns || '').trim(),
+    submittedAt: new Date().toISOString(),
+  };
+
+  if (existingIdx >= 0) interview.panelScorecards[existingIdx] = entry;
+  else interview.panelScorecards.unshift(entry);
+
+  const summary = aggregatePanelVotes(interview.id, interview.panelScorecards, activeWeights);
+  interview.rating = summary.overallAverage;
+  interview.status = 'completed';
+
+  const appRecord = repo.applications.find((a) => a.id === interview.applicationId);
+  if (appRecord) {
+    appRecord.internalNotes.unshift({
+      id: `n_panel_${Date.now()}`,
+      authorName: reviewerName,
+      text: `[Panel Vote: ${parsed.data.recommendation.replace('_', ' ').toUpperCase()} · ${weightedScore}/100 weighted · ${averageRating}/5] ${parsed.data.strengths.trim()}`,
+      createdAt: new Date().toISOString(),
+    });
+    appRecord.updatedAt = new Date().toISOString();
+  }
+
+  addAudit(
+    { id: authed.user.id, name: authed.user.name, portal: authed.user.portal },
+    'interview.panel_scorecard.submitted',
+    'Interview',
+    interview.id,
+    `${reviewerName} voted ${parsed.data.recommendation} (${weightedScore}/100 weighted) for ${interview.candidateName}; consensus: ${summary.consensus}`
+  );
+  res.status(existingIdx >= 0 ? 200 : 201).json({ entry, summary, interview, weights: activeWeights });
+});
+
+app.get('/api/hr/interviews/:id/panel-scorecards/audit.pdf', requireAuth, requirePortal('hr', 'admin'), async (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const allowed =
+    hasPermission(authed.user, 'reports:export') ||
+    hasPermission(authed.user, 'interviews:manage') ||
+    hasPermission(authed.user, 'audit:view');
+  if (!allowed) {
+    res.status(403).json({ error: 'Permission denied: requires reports:export, interviews:manage, or audit:view.' });
+    return;
+  }
+
+  const interview = repo.interviews.find((iv) => iv.id === req.params.id);
+  if (!interview) {
+    res.status(404).json({ error: 'Interview not found.' });
+    return;
+  }
+
+  try {
+    const weights = panelWeightsByInterviewId.get(interview.id) || DEFAULT_SCORECARD_WEIGHTS;
+    const summary = aggregatePanelVotes(interview.id, interview.panelScorecards || [], weights);
+    const relatedAuditEvents = repo.auditEvents.filter((ev) => ev.entityId === interview.id);
+    const result = await generateSignedScorecardAuditPdf({
+      organisationName: repo.organisation.name,
+      interview,
+      summary,
+      weights,
+      auditEvents: relatedAuditEvents,
+      signer: {
+        id: authed.user.id,
+        name: authed.user.name,
+        portal: authed.user.portal,
+        title: authed.user.title,
+      },
+    });
+
+    addAudit(
+      { id: authed.user.id, name: authed.user.name, portal: authed.user.portal },
+      'interview.panel_scorecards.audit_pdf_exported',
+      'Interview',
+      interview.id,
+      `Exported signed audit PDF (${result.certificateId}, SHA-256 ${result.contentSha256.slice(0, 12)}…) for ${interview.candidateName}`
+    );
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${result.filename}"`);
+    res.setHeader('X-Audit-Certificate-Id', result.certificateId);
+    res.setHeader('X-Audit-Algorithm', result.algorithm);
+    res.setHeader('X-Audit-Content-Sha256', result.contentSha256);
+    res.setHeader('X-Audit-Signature', result.signature);
+    res.setHeader('X-Audit-Signed-At', result.signedAt);
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'Content-Disposition, X-Audit-Certificate-Id, X-Audit-Algorithm, X-Audit-Content-Sha256, X-Audit-Signature, X-Audit-Signed-At'
+    );
+    res.send(result.buffer);
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message || 'Failed to generate signed scorecard audit PDF.' });
+  }
+});
+
+// ── Round 5: Panel Comments (@mentions), Nudges, Comparison, Question Bank, Onboarding & Bench Transition ──
+const panelCommentsByInterviewId = new Map<string, PanelComment[]>();
+const panelNudgesByInterviewId = new Map<string, InterviewerNudgeRecord[]>();
+const questionBankItems: QuestionBankItem[] = createSeedQuestionBank();
+
+function getOfferScorecardLinks(): OfferScorecardLink[] {
+  const links: OfferScorecardLink[] = [];
+  const byApp = new Map<string, OfferScorecardLink>();
+  for (const iv of repo.interviews) {
+    const entries = iv.panelScorecards || [];
+    if (entries.length === 0) continue;
+    const weights = panelWeightsByInterviewId.get(iv.id) || DEFAULT_SCORECARD_WEIGHTS;
+    const summary = aggregatePanelVotes(iv.id, entries, weights);
+    const link: OfferScorecardLink = {
+      applicationId: iv.applicationId,
+      candidateId: iv.candidateId,
+      interviewId: iv.id,
+      weightedScore: summary.weightedAverageScore ?? 0,
+      overallAverage: summary.overallAverage,
+      totalVotes: summary.totalVotes,
+      consensus: summary.consensus,
+    };
+    const existing = byApp.get(iv.applicationId);
+    if (!existing || link.totalVotes > existing.totalVotes || link.weightedScore >= existing.weightedScore) {
+      byApp.set(iv.applicationId, link);
+    }
+  }
+  for (const v of byApp.values()) links.push(v);
+  return links;
+}
+
+app.get('/api/hr/interviews/:id/panel-comments', requireAuth, requirePortal('hr', 'admin'), (req, res) => {
+  const interview = repo.interviews.find((iv) => iv.id === req.params.id);
+  if (!interview) {
+    res.status(404).json({ error: 'Interview not found.' });
+    return;
+  }
+  const comments = panelCommentsByInterviewId.get(interview.id) || [];
+  const mentionSuggestions = repo.users
+    .filter((u) => (u.portal === 'hr' || u.portal === 'admin') && u.status === 'active')
+    .map((u) => ({ id: u.id, name: u.name, title: u.title, handle: u.name.split(' ')[0] }));
+  res.json({ comments, mentionSuggestions });
+});
+
+app.post('/api/hr/interviews/:id/panel-comments', requireAuth, requirePortal('hr', 'admin'), (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const schema = z.object({ body: z.string().trim().min(2).max(1600) });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Enter a comment between 2 and 1,600 characters.' });
+    return;
+  }
+  const interview = repo.interviews.find((iv) => iv.id === req.params.id);
+  if (!interview) {
+    res.status(404).json({ error: 'Interview not found.' });
+    return;
+  }
+  const mentions = extractMentions(parsed.data.body);
+  const comment: PanelComment = {
+    id: `pcm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    interviewId: interview.id,
+    authorId: authed.user.id,
+    authorName: authed.user.name,
+    authorTitle: authed.user.title || 'Hiring Team',
+    body: parsed.data.body,
+    mentions,
+    createdAt: new Date().toISOString(),
+  };
+  const existing = panelCommentsByInterviewId.get(interview.id) || [];
+  existing.push(comment);
+  panelCommentsByInterviewId.set(interview.id, existing);
+
+  // Notify @mentioned HR/Admin teammates
+  if (mentions.length > 0) {
+    const lowerMentions = new Set(mentions.map((m) => m.toLowerCase()));
+    for (const u of repo.users) {
+      if (u.id === authed.user.id || u.portal === 'candidate') continue;
+      const first = u.name.split(' ')[0].toLowerCase();
+      if (lowerMentions.has(u.name.toLowerCase()) || lowerMentions.has(first)) {
+        addNotification(
+          u.id,
+          u.portal,
+          'interview',
+          `Mentioned on ${interview.candidateName}'s debrief`,
+          `${authed.user.name}: "${parsed.data.body.slice(0, 140)}"`
+        );
+      }
+    }
+  }
+  addAudit(
+    { id: authed.user.id, name: authed.user.name, portal: authed.user.portal },
+    'interview.panel_comment.created',
+    'Interview',
+    interview.id,
+    `${authed.user.name} posted a panel debrief comment${mentions.length ? ` (mentions: ${mentions.join(', ')})` : ''}`
+  );
+  res.status(201).json({ comment, comments: existing });
+});
+
+app.get('/api/hr/scorecards/pending-nudges', requireAuth, requirePortal('hr', 'admin'), (_req, res) => {
+  const defaultPanel = repo.users
+    .filter((u) => (u.portal === 'hr' || u.portal === 'admin') && u.status === 'active')
+    .slice(0, 3)
+    .map((u) => u.name);
+  const items = repo.interviews.map((iv) => ({
+    interviewId: iv.id,
+    candidateName: iv.candidateName,
+    jobTitle: iv.jobTitle,
+    pendingInterviewers: detectPendingInterviewers(iv, defaultPanel),
+    nudges: panelNudgesByInterviewId.get(iv.id) || [],
+  }));
+  res.json({ items });
+});
+
+app.post('/api/hr/interviews/:id/panel-nudges', requireAuth, requirePortal('hr', 'admin'), requirePermission('interviews:manage'), (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const schema = z.object({
+    interviewerName: z.string().trim().min(2).max(120).optional(),
+    message: z.string().trim().min(4).max(600).optional(),
+  });
+  const parsed = schema.safeParse(req.body || {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid nudge request.' });
+    return;
+  }
+  const interview = repo.interviews.find((iv) => iv.id === req.params.id);
+  if (!interview) {
+    res.status(404).json({ error: 'Interview not found.' });
+    return;
+  }
+  const defaultPanel = repo.users
+    .filter((u) => (u.portal === 'hr' || u.portal === 'admin') && u.status === 'active')
+    .slice(0, 3)
+    .map((u) => u.name);
+  const targets = parsed.data.interviewerName
+    ? [parsed.data.interviewerName]
+    : detectPendingInterviewers(interview, defaultPanel);
+  if (targets.length === 0) {
+    res.status(400).json({ error: 'No pending interviewers to nudge for this panel.' });
+    return;
+  }
+  const list = panelNudgesByInterviewId.get(interview.id) || [];
+  const created: InterviewerNudgeRecord[] = [];
+  for (const name of targets) {
+    const msg =
+      parsed.data.message ||
+      `Friendly reminder: please submit your independent scorecard and hiring vote for ${interview.candidateName} (${interview.jobTitle}).`;
+    const record: InterviewerNudgeRecord = {
+      id: `ndg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      interviewId: interview.id,
+      interviewerName: name,
+      sentByName: authed.user.name,
+      message: msg,
+      sentAt: new Date().toISOString(),
+    };
+    list.unshift(record);
+    created.push(record);
+    const matchedUser = repo.users.find(
+      (u) => u.portal !== 'candidate' && u.name.toLowerCase().includes(name.split(' ')[0].toLowerCase())
+    );
+    if (matchedUser) {
+      addNotification(matchedUser.id, matchedUser.portal, 'interview', `Scorecard Reminder: ${interview.candidateName}`, msg);
+    }
+  }
+  panelNudgesByInterviewId.set(interview.id, list.slice(0, 30));
+  addAudit(
+    { id: authed.user.id, name: authed.user.name, portal: authed.user.portal },
+    'interview.panel_nudge.sent',
+    'Interview',
+    interview.id,
+    `Sent pending scorecard reminder to ${targets.join(', ')} for ${interview.candidateName}`
+  );
+  res.status(201).json({ sent: created, nudges: list.slice(0, 30) });
+});
+
+app.get('/api/hr/scorecards/comparison', requireAuth, requirePortal('hr', 'admin'), (req, res) => {
+  const rawIds = typeof req.query.ids === 'string' ? req.query.ids.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+  const rows = buildCandidateComparisonRows(
+    repo.interviews,
+    repo.applications,
+    repo.candidates,
+    panelWeightsByInterviewId,
+    rawIds
+  );
+  res.json({ rows });
+});
+
+app.get('/api/hr/question-bank', requireAuth, requirePortal('hr', 'admin'), (req, res) => {
+  const queryText = typeof req.query.q === 'string' ? req.query.q : undefined;
+  const roleTag = typeof req.query.roleTag === 'string' ? req.query.roleTag : undefined;
+  const category = (typeof req.query.category === 'string' ? req.query.category : 'all') as QuestionBankItem['category'] | 'all';
+  const difficulty = (typeof req.query.difficulty === 'string' ? req.query.difficulty : 'all') as QuestionBankItem['difficulty'] | 'all';
+  const filtered = filterQuestionBank(questionBankItems, { query: queryText, roleTag, category, difficulty });
+  const allRoleTags = Array.from(new Set(questionBankItems.flatMap((q) => q.roleTags))).sort();
+  res.json({ items: filtered, totalCount: questionBankItems.length, roleTags: allRoleTags });
+});
+
+app.post('/api/hr/question-bank', requireAuth, requirePortal('hr', 'admin'), requirePermission('interviews:manage'), (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const schema = z.object({
+    prompt: z.string().trim().min(8).max(800),
+    category: z.enum(['technical', 'system_design', 'problem_solving', 'behavioral', 'role_fit']),
+    difficulty: z.enum(['easy', 'medium', 'hard']),
+    roleTags: z.array(z.string().trim().min(1).max(40)).min(1).max(8),
+    expectedSignals: z.string().trim().min(4).max(800),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Complete all question fields.' });
+    return;
+  }
+  const now = new Date().toISOString();
+  const item: QuestionBankItem = {
+    id: `qb_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+    prompt: parsed.data.prompt,
+    category: parsed.data.category,
+    difficulty: parsed.data.difficulty,
+    roleTags: Array.from(new Set(parsed.data.roleTags)),
+    expectedSignals: parsed.data.expectedSignals,
+    createdByName: authed.user.name,
+    createdAt: now,
+    updatedAt: now,
+  };
+  questionBankItems.unshift(item);
+  addAudit({ id: authed.user.id, name: authed.user.name, portal: authed.user.portal }, 'question_bank.created', 'QuestionBank', item.id, `Added question tagged ${item.roleTags.join(', ')}`);
+  res.status(201).json({ item });
+});
+
+app.delete('/api/hr/question-bank/:id', requireAuth, requirePortal('hr', 'admin'), requirePermission('interviews:manage'), (req, res) => {
+  const idx = questionBankItems.findIndex((q) => q.id === req.params.id);
+  if (idx < 0) {
+    res.status(404).json({ error: 'Question not found.' });
+    return;
+  }
+  const [removed] = questionBankItems.splice(idx, 1);
+  res.json({ deleted: true, id: removed.id });
+});
+
+app.get('/api/hr/offers/scorecard-links', requireAuth, requirePortal('hr', 'admin'), (_req, res) => {
+  const links = getOfferScorecardLinks();
+  const suggestions: Record<string, { suggestedAmount: number; tier: string; percentile: number }> = {};
+  for (const l of links) {
+    const app = repo.applications.find((a) => a.id === l.applicationId);
+    const job = app ? repo.jobs.find((j) => j.id === app.jobId) : undefined;
+    suggestions[l.applicationId] = suggestCompBandFromScore(l.weightedScore, job?.salaryMin || 1500000, job?.salaryMax || 3200000);
+  }
+  res.json({ links, suggestions });
+});
+
+app.get('/api/hr/onboarding/checklists', requireAuth, requirePortal('hr', 'admin'), (_req, res) => {
+  const records = repo.offers.map((o) => ({
+    offerId: o.id,
+    applicationId: o.applicationId,
+    candidateId: o.candidateId,
+    candidateName: o.candidateName,
+    jobTitle: o.jobTitle,
+    department: o.department,
+    location: o.location,
+    joiningDate: o.joiningDate,
+    status: o.status,
+    signedAt: o.signedAt,
+    benchEmployeeId: o.benchEmployeeId,
+    benchEmployeeCode: o.benchEmployeeCode,
+    transitionedToBenchAt: o.transitionedToBenchAt,
+    checklist: o.onboardingChecklist,
+    progress: computeOnboardingProgress(o.onboardingChecklist),
+  }));
+  res.json({ records });
+});
+
+app.patch('/api/hr/offers/:id/onboarding', requireAuth, requirePortal('hr', 'admin'), requirePermission('offers:manage'), (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const offer = repo.offers.find((o) => o.id === req.params.id);
+  if (!offer) {
+    res.status(404).json({ error: 'Offer not found.' });
+    return;
+  }
+  const schema = z.object({
+    taskId: z.string().optional(),
+    completed: z.boolean().optional(),
+    newTask: z
+      .object({
+        item: z.string().trim().min(3).max(160),
+        owner: z.enum(['hr', 'candidate', 'it']).default('hr'),
+        dueDate: z.string().optional(),
+      })
+      .optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid onboarding checklist update.' });
+    return;
+  }
+  const now = new Date().toISOString();
+  if (parsed.data.taskId && typeof parsed.data.completed === 'boolean') {
+    const task = offer.onboardingChecklist.find((t) => t.id === parsed.data.taskId);
+    if (!task) {
+      res.status(404).json({ error: 'Checklist task not found.' });
+      return;
+    }
+    task.completed = parsed.data.completed;
+    task.completedAt = parsed.data.completed ? now : undefined;
+    task.completedBy = parsed.data.completed ? authed.user.name : undefined;
+  }
+  if (parsed.data.newTask) {
+    offer.onboardingChecklist.push({
+      id: `chk_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      item: parsed.data.newTask.item,
+      owner: parsed.data.newTask.owner,
+      dueDate: parsed.data.newTask.dueDate,
+      completed: false,
+    });
+  }
+  const progress = computeOnboardingProgress(offer.onboardingChecklist);
+  addAudit(
+    { id: authed.user.id, name: authed.user.name, portal: authed.user.portal },
+    'offer.onboarding.updated',
+    'Offer',
+    offer.id,
+    `Updated onboarding checklist for ${offer.candidateName} (${progress.completed}/${progress.total})`
+  );
+  res.json({ offer, progress });
+});
+
+app.post('/api/hr/offers/:id/transition-to-bench', requireAuth, requirePortal('hr', 'admin'), requirePermission('offers:manage'), (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const offer = repo.offers.find((o) => o.id === req.params.id);
+  if (!offer) {
+    res.status(404).json({ error: 'Offer not found.' });
+    return;
+  }
+  if (offer.benchEmployeeId) {
+    res.status(409).json({ error: `Already transitioned to bench (${offer.benchEmployeeCode || offer.benchEmployeeId}).` });
+    return;
+  }
+  const override = Boolean(req.body?.overrideIncomplete);
+  const progress = computeOnboardingProgress(offer.onboardingChecklist);
+  if (!progress.readyForBench && !override) {
+    res.status(400).json({ error: `Complete all onboarding checklist tasks (${progress.completed}/${progress.total}) before transitioning to bench.` });
+    return;
+  }
+  const candidate = repo.candidates.find((c) => c.id === offer.candidateId);
+  const nowIso = new Date().toISOString();
+  const nextEmpNum = 1300 + repo.benchEmployees.length;
+  const newEmpId = `emp_onb_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+  const newEmpCode = `NISI-E-${nextEmpNum}`;
+
+  const newEmployee: BenchEmployee = {
+    id: newEmpId,
+    organisationId: repo.organisation.id,
+    employeeCode: newEmpCode,
+    name: offer.candidateName,
+    email: candidate?.email?.replace(/@ext-mail\.in$/i, '@nakshatara.ai') || `${offer.candidateName.toLowerCase().replace(/[^a-z0-9]+/g, '.')}@nakshatara.ai`,
+    title: offer.jobTitle,
+    department: offer.department,
+    location: offer.location || candidate?.location || 'Bengaluru',
+    workMode: 'Hybrid',
+    totalExperienceYears: candidate?.totalExperienceYears || 3,
+    primarySkills: (candidate?.skills || ['Fullstack']).slice(0, 6),
+    secondarySkills: (candidate?.skills || []).slice(6),
+    certifications: candidate?.certifications || [],
+    benchStatus: 'available',
+    allocationPercent: 0,
+    benchSince: offer.joiningDate || nowIso.slice(0, 10),
+    costRateMonthly: Math.round(offer.annualCompensation / 12),
+    currency: offer.currency || 'INR',
+    lastProjectName: `Post-Hire Onboarding (${offer.id})`,
+    notes: `Transitioned from signed offer ${offer.id} by ${authed.user.name}.`,
+    updatedAt: nowIso,
+  };
+  repo.benchEmployees.unshift(newEmployee);
+  offer.benchEmployeeId = newEmpId;
+  offer.benchEmployeeCode = newEmpCode;
+  offer.transitionedToBenchAt = nowIso;
+
+  const appRec = repo.applications.find((a) => a.id === offer.applicationId);
+  if (appRec) {
+    appRec.stage = 'hired';
+    appRec.updatedAt = nowIso;
+  }
+
+  addAudit(
+    { id: authed.user.id, name: authed.user.name, portal: authed.user.portal },
+    'offer.transitioned_to_bench',
+    'BenchEmployee',
+    newEmpId,
+    `Transitioned ${offer.candidateName} from post-hire onboarding to active bench (${newEmpCode})`
+  );
+  res.status(201).json({ offer, employee: newEmployee, progress });
+});
+
+app.patch('/api/candidate/offers/:id/onboarding', requireAuth, requirePortal('candidate'), (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const cand = getCandidateForUser(authed.user);
+  const offer = repo.offers.find((o) => o.id === req.params.id && o.candidateId === cand.id);
+  if (!offer) {
+    res.status(404).json({ error: 'Offer not found.' });
+    return;
+  }
+  const schema = z.object({ taskId: z.string().min(1), completed: z.boolean() });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid task update.' });
+    return;
+  }
+  const task = offer.onboardingChecklist.find((t) => t.id === parsed.data.taskId);
+  if (!task) {
+    res.status(404).json({ error: 'Onboarding task not found.' });
+    return;
+  }
+  if (task.owner && task.owner !== 'candidate') {
+    res.status(403).json({ error: 'This onboarding task is owned by HR or IT.' });
+    return;
+  }
+  task.completed = parsed.data.completed;
+  task.completedAt = parsed.data.completed ? new Date().toISOString() : undefined;
+  task.completedBy = parsed.data.completed ? cand.name : undefined;
+  res.json({ offer, progress: computeOnboardingProgress(offer.onboardingChecklist) });
+});
+
+// Stage SLA Alerts & Follow-Up Nudges
+app.get('/api/hr/sla-alerts', requireAuth, requirePortal('hr', 'admin'), (req, res) => {
+  const overrideDays = req.query.defaultDays ? Number(req.query.defaultDays) : undefined;
+  const custom =
+    overrideDays && Number.isFinite(overrideDays) && overrideDays >= 1 && overrideDays <= 60
+      ? Object.fromEntries(Object.keys(DEFAULT_STAGE_SLA_DAYS).map((k) => [k, overrideDays]))
+      : undefined;
+  const alerts = evaluateStageSlaAlerts(repo.applications, repo.candidates, custom);
+  res.json({
+    alerts,
+    overdueCount: alerts.filter((a) => a.severity === 'overdue').length,
+    warningCount: alerts.filter((a) => a.severity === 'warning').length,
+    thresholds: { ...DEFAULT_STAGE_SLA_DAYS, ...(custom || {}) },
+  });
+});
+
+app.post('/api/hr/sla-alerts/:applicationId/nudge', requireAuth, requirePortal('hr', 'admin'), requirePermission('communications:send'), (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const schema = z.object({
+    message: z.string().min(8).max(800),
+    channel: z.enum(['candidate', 'internal']).optional().default('candidate'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Enter a valid follow-up message.' });
+    return;
+  }
+  const appRecord = repo.applications.find((a) => a.id === req.params.applicationId);
+  if (!appRecord) {
+    res.status(404).json({ error: 'Application not found.' });
+    return;
+  }
+  const cand = repo.candidates.find((c) => c.id === appRecord.candidateId);
+  const nowIso = new Date().toISOString();
+
+  appRecord.internalNotes.unshift({
+    id: `n_sla_${Date.now()}`,
+    authorName: authed.user.name,
+    text: `[SLA Nudge · ${parsed.data.channel.toUpperCase()}] ${parsed.data.message.trim()}`,
+    createdAt: nowIso,
+  });
+  if (parsed.data.channel === 'candidate' && cand?.userId) {
+    addNotification(
+      cand.userId,
+      'candidate',
+      'application',
+      `Status update: ${appRecord.jobTitle}`,
+      parsed.data.message.trim()
+    );
+  }
+  addAudit(
+    { id: authed.user.id, name: authed.user.name, portal: authed.user.portal },
+    'application.sla_nudge.sent',
+    'Application',
+    appRecord.id,
+    `Sent ${parsed.data.channel} SLA follow-up nudge for ${appRecord.candidateName}`
+  );
+  res.json({ ok: true, applicationId: appRecord.id, sentAt: nowIso });
+});
+
+// Bulk CSV Candidate Import with Duplicate Detection & Merge
+app.post('/api/hr/candidates/import-csv', requireAuth, requirePortal('hr', 'admin'), requirePermission('candidates:source'), (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const schema = z.object({
+    csvText: z.string().min(10).max(524288),
+    mode: z.enum(['preview', 'commit']).default('preview'),
+    duplicateStrategy: z.enum(['skip', 'merge']).default('merge'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Provide valid CSV text (under 512 KB).' });
+    return;
+  }
+  const rows = parseCandidatesCsv(parsed.data.csvText, repo.candidates, 250);
+  if (rows.length === 0) {
+    res.status(400).json({ error: 'CSV must include a header row (e.g., name,email,skills) and at least one data row.' });
+    return;
+  }
+
+  let createdCount = 0;
+  let mergedCount = 0;
+  let skippedCount = 0;
+
+  if (parsed.data.mode === 'commit') {
+    for (const row of rows) {
+      if (row.status === 'invalid') {
+        skippedCount += 1;
+        continue;
+      }
+      if (row.status === 'duplicate') {
+        if (parsed.data.duplicateStrategy === 'merge' && row.existingCandidateId) {
+          const existing = repo.candidates.find((c) => c.id === row.existingCandidateId);
+          if (existing) {
+            mergeCandidateRecord(existing, row, authed.user.name);
+            mergedCount += 1;
+            continue;
+          }
+        }
+        skippedCount += 1;
+        continue;
+      }
+      const newCand: Candidate = {
+        id: `cand_csv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name: row.name,
+        email: row.email,
+        phone: row.phone,
+        location: row.location,
+        headline: row.headline,
+        source: normalizeCandidateSource(row.source),
+        totalExperienceYears: row.totalExperienceYears,
+        educationLevel: row.educationLevel,
+        skills: row.skills,
+        education: [],
+        experience: [],
+        projects: [],
+        certifications: [],
+        resumeIds: [],
+        savedJobIds: [],
+        consent: {
+          dataProcessing: true,
+          aiAssistedReview: true,
+          talentPoolRetention: true,
+          updatedAt: new Date().toISOString(),
+        },
+        internalHrNotes: [
+          `[${authed.user.name}] Imported via Bulk CSV (source: ${row.source}) on ${new Date().toISOString().slice(0, 10)}.`,
+        ],
+        createdAt: new Date().toISOString(),
+      };
+      repo.candidates.unshift(newCand);
+      createdCount += 1;
+    }
+
+    addAudit(
+      { id: authed.user.id, name: authed.user.name, portal: authed.user.portal },
+      'candidate.bulk_csv.imported',
+      'Candidate',
+      'batch',
+      `Bulk CSV import: ${createdCount} created, ${mergedCount} merged, ${skippedCount} skipped`
+    );
+  }
+
+  res.status(parsed.data.mode === 'commit' ? 201 : 200).json({
+    mode: parsed.data.mode,
+    duplicateStrategy: parsed.data.duplicateStrategy,
+    totalRows: rows.length,
+    newCount: rows.filter((r) => r.status === 'new').length,
+    duplicateCount: rows.filter((r) => r.status === 'duplicate').length,
+    invalidCount: rows.filter((r) => r.status === 'invalid').length,
+    createdCount,
+    mergedCount,
+    skippedCount,
+    rows,
+  });
+});
+
+// Executive Weekly Funnel Digest PDF & CSV
+app.get('/api/hr/reports/executive-digest.pdf', requireAuth, requirePortal('hr', 'admin'), requirePermission('reports:export'), async (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  try {
+    const slaAlerts = evaluateStageSlaAlerts(repo.applications, repo.candidates);
+    const pdf = await buildExecutiveDigestPdfBuffer({
+      organisationName: repo.organisation.name,
+      generatedBy: authed.user.name,
+      jobs: repo.jobs,
+      candidates: repo.candidates,
+      applications: repo.applications,
+      interviews: repo.interviews,
+      offers: repo.offers,
+      slaAlerts,
+    });
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', 'attachment; filename="nakshatara-executive-weekly-digest.pdf"');
+    res.send(pdf);
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message || 'Failed to generate executive digest PDF.' });
+  }
+});
+
+app.get('/api/hr/reports/executive-digest.csv', requireAuth, requirePortal('hr', 'admin'), requirePermission('reports:export'), (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const slaAlerts = evaluateStageSlaAlerts(repo.applications, repo.candidates);
+  const csv = buildExecutiveDigestCsv({
+    organisationName: repo.organisation.name,
+    generatedBy: authed.user.name,
+    jobs: repo.jobs,
+    candidates: repo.candidates,
+    applications: repo.applications,
+    interviews: repo.interviews,
+    offers: repo.offers,
+    slaAlerts,
+  });
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="nakshatara-executive-weekly-digest.csv"');
+  res.send(csv);
+});
+
 app.get('/api/hr/assessments', requireAuth, requirePortal('hr'), (_req, res) => {
   res.json({ assessments: repo.assessments, applications: repo.applications });
 });
@@ -1854,10 +2747,11 @@ app.post('/api/hr/offers', requireAuth, requirePortal('hr'), requirePermission('
     location: parsed.data.location,
     status: 'pending_approval' as const,
     onboardingChecklist: [
-      { id: `chk_${Date.now()}_1`, item: 'Signed offer acceptance uploaded', completed: false },
-      { id: `chk_${Date.now()}_2`, item: 'Background verification initiated', completed: false },
-      { id: `chk_${Date.now()}_3`, item: 'Laptop & workspace credentials provisioned', completed: false },
-      { id: `chk_${Date.now()}_4`, item: 'Day-1 orientation invite scheduled', completed: false },
+      { id: `chk_${Date.now()}_1`, item: 'Signed offer acceptance uploaded', owner: 'candidate' as const, completed: false },
+      { id: `chk_${Date.now()}_2`, item: 'Submit government ID & bank details for payroll', owner: 'candidate' as const, completed: false },
+      { id: `chk_${Date.now()}_3`, item: 'Background verification initiated', owner: 'hr' as const, completed: false },
+      { id: `chk_${Date.now()}_4`, item: 'Laptop & workspace credentials provisioned', owner: 'it' as const, completed: false },
+      { id: `chk_${Date.now()}_5`, item: 'Day-1 orientation & bench buddy invite scheduled', owner: 'hr' as const, completed: false },
     ],
     createdAt: new Date().toISOString(),
   };
@@ -1962,6 +2856,10 @@ app.post('/api/hr/offers/:id/release', requireAuth, requirePortal('hr'), require
     res.status(404).json({ error: 'Offer not found.' });
     return;
   }
+  const letterText = typeof req.body?.letterText === 'string' ? req.body.letterText.trim().slice(0, 15000) : '';
+  if (letterText) {
+    offer.letterText = letterText;
+  }
   offer.status = 'released';
   offer.approvedByName = authed.user.name;
   const linkedApproval = repo.approvals.find((a) => a.entityId === offer.id && a.status === 'pending');
@@ -1969,7 +2867,207 @@ app.post('/api/hr/offers/:id/release', requireAuth, requirePortal('hr'), require
     linkedApproval.status = 'approved';
     linkedApproval.decidedAt = new Date().toISOString();
   }
+  const cand = repo.candidates.find((c) => c.id === offer.candidateId);
+  const candUser = cand
+    ? repo.users.find((u) => u.portal === 'candidate' && u.email.toLowerCase() === cand.email.toLowerCase())
+    : undefined;
+  if (candUser) {
+    addNotification(
+      candUser.id,
+      'candidate',
+      'offer',
+      `Formal Offer Released: ${offer.jobTitle}`,
+      `Congratulations! Your employment offer for ${offer.jobTitle} (${offer.location}) is ready to review, download as PDF, and e-sign.`
+    );
+  }
+  realtimeHub.broadcastToPortal('candidate', 'pipeline:updated', { entity: 'offer', id: offer.id });
+  realtimeHub.recordActivity({
+    type: 'offer_created',
+    actorName: authed.user.name,
+    actorPortal: 'hr',
+    summary: `Released offer letter for ${offer.candidateName} (${offer.jobTitle})`,
+    entityId: offer.id,
+  });
   addAudit({ id: authed.user.id, name: authed.user.name, portal: 'hr' }, 'offer.released', 'Offer', offer.id, `Released offer for ${offer.candidateName}`);
+  res.json({ offer });
+});
+
+app.get('/api/hr/offers/:id/pdf', requireAuth, requirePortal('hr', 'admin'), requirePermission('offers:manage'), async (req, res) => {
+  const offer = repo.offers.find((o) => o.id === req.params.id);
+  if (!offer) {
+    res.status(404).json({ error: 'Offer not found.' });
+    return;
+  }
+  try {
+    const pdfBuffer = await generateOfferLetterPdf(offer);
+    const filename = buildSafeOfferPdfFilename(offer);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Content-Length', pdfBuffer.length);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.send(pdfBuffer);
+  } catch (err) {
+    res.status(500).json({ error: `Failed to generate offer letter PDF: ${(err as Error).message}` });
+  }
+});
+
+app.get('/api/candidate/offers/:id/pdf', requireAuth, requirePortal('candidate'), async (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const cand = getCandidateForUser(authed.user);
+  const offer = repo.offers.find(
+    (o) => o.id === req.params.id && o.candidateId === cand.id && ['released', 'accepted', 'declined'].includes(o.status)
+  );
+  if (!offer) {
+    res.status(404).json({ error: 'Offer not found or not yet released.' });
+    return;
+  }
+  try {
+    const pdfBuffer = await generateOfferLetterPdf(offer);
+    const filename = buildSafeOfferPdfFilename(offer);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Content-Length', pdfBuffer.length);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.send(pdfBuffer);
+  } catch (err) {
+    res.status(500).json({ error: `Failed to generate offer letter PDF: ${(err as Error).message}` });
+  }
+});
+
+app.post('/api/candidate/offers/:id/sign', requireAuth, requirePortal('candidate'), (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const cand = getCandidateForUser(authed.user);
+  const offer = repo.offers.find((o) => o.id === req.params.id && o.candidateId === cand.id);
+  if (!offer) {
+    res.status(404).json({ error: 'Offer not found.' });
+    return;
+  }
+  if (offer.status !== 'released') {
+    res.status(400).json({ error: `Only released offers can be signed (current status: ${offer.status}).` });
+    return;
+  }
+  const schema = z.object({
+    signedByName: z.string().min(2).max(120),
+    accepted: z.literal(true),
+    signatureDataUrl: z
+      .string()
+      .max(360_000)
+      .refine((v) => v.startsWith('data:image/png;base64,'), 'Signature image must be a PNG data URL.')
+      .optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Please enter your full legal name and confirm acceptance to e-sign.' });
+    return;
+  }
+  const signedAt = new Date().toISOString();
+  const signedByName = parsed.data.signedByName.trim();
+  const hashPayload = [
+    offer.id,
+    offer.candidateId,
+    signedByName,
+    offer.annualCompensation,
+    offer.bonusPercent,
+    offer.joiningDate,
+    signedAt,
+    parsed.data.signatureDataUrl ? crypto.createHash('sha256').update(parsed.data.signatureDataUrl).digest('hex') : 'typed-signature',
+  ].join('|');
+  const signatureHash = crypto.createHash('sha256').update(hashPayload).digest('hex');
+
+  offer.status = 'accepted';
+  offer.signedByName = signedByName;
+  offer.signedAt = signedAt;
+  offer.signatureDataUrl = parsed.data.signatureDataUrl;
+  offer.signatureHash = signatureHash;
+  if (offer.onboardingChecklist.length > 0) {
+    offer.onboardingChecklist[0].completed = true;
+  }
+
+  const application = repo.applications.find((a) => a.id === offer.applicationId);
+  if (application && application.stage !== 'hired') {
+    const prev = application.stage;
+    application.stage = 'hired';
+    application.updatedAt = signedAt;
+    application.stageHistory.push({
+      from: prev,
+      to: 'hired',
+      actorName: signedByName,
+      actorRole: 'Candidate',
+      reason: `Offer e-signed by ${signedByName} (SHA-256 ${signatureHash.slice(0, 12)})`,
+      timestamp: signedAt,
+    });
+  }
+
+  repo.users
+    .filter((u) => (u.portal === 'hr' || u.portal === 'admin') && u.status === 'active')
+    .forEach((u) => {
+      addNotification(
+        u.id,
+        u.portal,
+        'offer',
+        `Offer Accepted & E-Signed: ${offer.candidateName}`,
+        `${signedByName} electronically signed the offer for ${offer.jobTitle} (hash ${signatureHash.slice(0, 12)}). Onboarding initiated.`
+      );
+    });
+  realtimeHub.broadcastToPortal('hr', 'pipeline:updated', { entity: 'offer', id: offer.id });
+  realtimeHub.broadcastToPortal('admin', 'pipeline:updated', { entity: 'offer', id: offer.id });
+  realtimeHub.recordActivity({
+    type: 'offer_created',
+    actorName: signedByName,
+    actorPortal: 'candidate',
+    summary: `E-signed and accepted offer for ${offer.jobTitle}`,
+    entityId: offer.id,
+  });
+  addAudit(
+    { id: authed.user.id, name: signedByName, portal: 'candidate' },
+    'offer.signed',
+    'Offer',
+    offer.id,
+    `Candidate e-signed offer (${signatureHash.slice(0, 16)})`
+  );
+  res.json({ offer });
+});
+
+app.post('/api/candidate/offers/:id/decline', requireAuth, requirePortal('candidate'), (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const cand = getCandidateForUser(authed.user);
+  const offer = repo.offers.find((o) => o.id === req.params.id && o.candidateId === cand.id);
+  if (!offer) {
+    res.status(404).json({ error: 'Offer not found.' });
+    return;
+  }
+  if (offer.status !== 'released') {
+    res.status(400).json({ error: 'Only released offers can be declined.' });
+    return;
+  }
+  const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 800) : '';
+  const declinedAt = new Date().toISOString();
+  offer.status = 'declined';
+  offer.declinedAt = declinedAt;
+  offer.declinedReason = reason || undefined;
+
+  repo.users
+    .filter((u) => (u.portal === 'hr' || u.portal === 'admin') && u.status === 'active')
+    .forEach((u) => {
+      addNotification(
+        u.id,
+        u.portal,
+        'offer',
+        `Offer Declined: ${offer.candidateName}`,
+        `${offer.candidateName} declined the offer for ${offer.jobTitle}.${reason ? ` Reason: ${reason}` : ''}`
+      );
+    });
+  realtimeHub.broadcastToPortal('hr', 'pipeline:updated', { entity: 'offer', id: offer.id });
+  realtimeHub.broadcastToPortal('admin', 'pipeline:updated', { entity: 'offer', id: offer.id });
+  addAudit(
+    { id: authed.user.id, name: authed.user.name, portal: 'candidate' },
+    'offer.declined',
+    'Offer',
+    offer.id,
+    `Candidate declined offer${reason ? `: ${reason}` : ''}`
+  );
   res.json({ offer });
 });
 
@@ -2572,6 +3670,63 @@ app.post('/api/candidate/apply', requireAuth, requirePortal('candidate'), (req, 
   addNotification(authed.user.id, 'candidate', 'application', `Application submitted: ${job.title}`, 'We received your application and will notify you as it progresses.');
   // Strictly return candidate-safe view (no matching score or HR notes)
   res.status(201).json({ application: toCandidateApplicationView(application) });
+});
+
+// Candidate-safe Application Stage Timeline (strips internal notes & match scores)
+app.get('/api/candidate/applications/:id/timeline', requireAuth, requirePortal('candidate'), (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const cand = getCandidateForUser(authed.user);
+  const appRecord = repo.applications.find((a) => a.id === req.params.id && a.candidateId === cand.id);
+  if (!appRecord) {
+    res.status(404).json({ error: 'Application not found.' });
+    return;
+  }
+  const timeline = appRecord.stageHistory.map((h) => ({
+    from: h.from,
+    to: h.to,
+    timestamp: h.timestamp,
+    summary: h.to === 'rejected'
+      ? 'Application closed'
+      : `Moved to ${h.to.replace(/_/g, ' ')}`,
+  }));
+  res.json({
+    applicationId: appRecord.id,
+    jobTitle: appRecord.jobTitle,
+    department: appRecord.department,
+    currentStage: appRecord.stage,
+    appliedAt: appRecord.appliedAt,
+    updatedAt: appRecord.updatedAt,
+    timeline,
+  });
+});
+
+// Candidate Self-Service Resume Tailor & ATS Coach
+app.post('/api/candidate/resume-coach', requireAuth, requirePortal('candidate'), (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const schema = z.object({
+    jobId: z.string().min(2).max(120),
+    resumeText: z.string().max(40000).optional().default(''),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Select a valid job and keep resume text under 40,000 characters.' });
+    return;
+  }
+  const cand = getCandidateForUser(authed.user);
+  const job = repo.jobs.find((j) => j.id === parsed.data.jobId && j.status === 'active');
+  if (!job) {
+    res.status(404).json({ error: 'Open job not found.' });
+    return;
+  }
+  const latestResume = repo.resumes.find((r) => r.candidateId === cand.id);
+  const resumeText = parsed.data.resumeText.trim() || latestResume?.rawText || `${cand.headline} ${cand.skills.join(', ')}`;
+  const result = scoreResumeAgainstJob({
+    resumeText,
+    candidateSkills: cand.skills,
+    experienceYears: cand.totalExperienceYears,
+    job,
+  });
+  res.json({ result });
 });
 
 app.post('/api/candidate/assessments/:id/submit', requireAuth, requirePortal('candidate'), (req, res) => {
@@ -4916,29 +6071,52 @@ function recordConnectorIngestion(sourceLabel: string) {
   }
 }
 
-function buildAcquisitionAnalytics(): AcquisitionAnalytics {
-  const totalCandidates = repo.candidates.length;
-  const totalReferrals = repo.referrals.length;
-  const totalSubmissions = repo.clientSubmissions.length;
-  const totalInterviews = repo.clientInterviews.filter((i) => i.status !== 'cancelled').length;
-  const totalSelected = repo.clientSubmissions.filter((s) => s.status === 'selected').length;
-  const totalOffersAccepted = repo.offerOnboardings.filter((o) =>
+function parseAnalyticsPeriod(raw: unknown): SourceAnalyticsPeriod {
+  const s = String(raw || '90d').trim().toLowerCase();
+  if (s === '30d' || s === '90d' || s === '180d' || s === 'all') return s;
+  return '90d';
+}
+
+function buildAcquisitionAnalytics(periodRaw: SourceAnalyticsPeriod = 'all'): AcquisitionAnalytics {
+  const period = parseAnalyticsPeriod(periodRaw);
+  const periodDays = getPeriodDays(period);
+  const budgetFactor = getPeriodBudgetFactor(period);
+  const cutoffMs = periodDays ? Date.now() - periodDays * 86_400_000 : 0;
+  const inWindow = (isoDate: string | undefined) => {
+    if (!periodDays || !isoDate) return true;
+    const ms = new Date(isoDate).getTime();
+    return Number.isNaN(ms) ? true : ms >= cutoffMs;
+  };
+
+  const filteredCandidates = repo.candidates.filter((c) => inWindow(c.createdAt));
+  const filteredReferrals = repo.referrals.filter((r) => inWindow(r.referralDate || r.updatedAt));
+  const filteredSubmissions = repo.clientSubmissions.filter((s) => inWindow(s.createdAt));
+  const filteredInterviews = repo.clientInterviews.filter((i) => i.status !== 'cancelled' && inWindow(i.scheduledAt));
+  const filteredOnboardings = repo.offerOnboardings.filter((o) => inWindow(o.createdAt));
+  const filteredApps = repo.applications.filter((a) => inWindow(a.appliedAt));
+
+  const totalCandidates = filteredCandidates.length;
+  const totalReferrals = filteredReferrals.length;
+  const totalSubmissions = filteredSubmissions.length;
+  const totalInterviews = filteredInterviews.length;
+  const totalSelected = filteredSubmissions.filter((s) => s.status === 'selected').length;
+  const totalOffersAccepted = filteredOnboardings.filter((o) =>
     ['offer_accepted', 'bgv', 'documents_pending', 'onboarding', 'joining_confirmed'].includes(o.stage)
   ).length;
-  const totalJoined = repo.offerOnboardings.filter((o) => o.stage === 'joining_confirmed').length;
-  const totalConverted = repo.candidateConversions.length;
+  const totalJoined = filteredOnboardings.filter((o) => o.stage === 'joining_confirmed').length;
+  const totalConverted = repo.candidateConversions.filter((c) => inWindow(c.convertedAt)).length;
 
-  const refSelectedOrJoined = repo.referrals.filter((r) => ['selected', 'joined'].includes(r.status)).length;
+  const refSelectedOrJoined = filteredReferrals.filter((r) => ['selected', 'joined'].includes(r.status)).length;
   const referralSuccessRate = totalReferrals > 0 ? Math.round((refSelectedOrJoined / totalReferrals) * 100) : 0;
   const submissionConversionRate = totalSubmissions > 0 ? Math.round((totalSelected / totalSubmissions) * 100) : 0;
   const interviewToSelectionRatio = totalInterviews > 0 ? Math.round((totalSelected / totalInterviews) * 100) : 0;
   const offerAcceptanceRate =
-    repo.offerOnboardings.length > 0 ? Math.round((totalOffersAccepted / repo.offerOnboardings.length) * 100) : 0;
+    filteredOnboardings.length > 0 ? Math.round((totalOffersAccepted / filteredOnboardings.length) * 100) : 0;
 
   const avgTimeToHireDays =
-    repo.offerOnboardings.length > 0
+    filteredOnboardings.length > 0
       ? Math.round(
-          repo.offerOnboardings.reduce((acc, o) => {
+          filteredOnboardings.reduce((acc, o) => {
             const cand = repo.candidates.find((c) => c.id === o.candidateId);
             if (!cand) return acc + 18;
             const days = Math.max(
@@ -4946,74 +6124,410 @@ function buildAcquisitionAnalytics(): AcquisitionAnalytics {
               Math.round((new Date(o.createdAt).getTime() - new Date(cand.createdAt).getTime()) / 86_400_000)
             );
             return acc + days;
-          }, 0) / repo.offerOnboardings.length
+          }, 0) / filteredOnboardings.length
         )
       : 0;
 
-  const sourceMap = new Map<
-    string,
-    { applications: number; screened: number; shortlisted: number; submissions: number; interviews: number; selected: number; joined: number }
-  >();
+  const budgetMap = new Map<CandidateSourcePlatform, SourceChannelBudget>();
+  for (const b of repo.sourceChannelBudgets) budgetMap.set(b.source, b);
 
-  const ensureSrc = (src: string) => {
-    const key = src || 'Other Authorised Source';
-    let entry = sourceMap.get(key);
+  type Bucket = {
+    source: CandidateSourcePlatform;
+    applications: number;
+    screenedIds: Set<string>;
+    shortlistedIds: Set<string>;
+    submissionIds: Set<string>;
+    submissions: number;
+    interviews: number;
+    interviewedIds: Set<string>;
+    selectedIds: Set<string>;
+    joinedIds: Set<string>;
+    offerTotalIds: Set<string>;
+    offerAcceptedIds: Set<string>;
+    matchScores: number[];
+    timeToHireDaysList: number[];
+    realizedRevenue: number;
+    pipelineRevenue: number;
+  };
+
+  const buckets = new Map<CandidateSourcePlatform, Bucket>();
+  const ensureBucket = (rawSource: string | undefined): Bucket => {
+    const key = normalizeCandidateSource(rawSource);
+    let entry = buckets.get(key);
     if (!entry) {
-      entry = { applications: 0, screened: 0, shortlisted: 0, submissions: 0, interviews: 0, selected: 0, joined: 0 };
-      sourceMap.set(key, entry);
+      entry = {
+        source: key,
+        applications: 0,
+        screenedIds: new Set(),
+        shortlistedIds: new Set(),
+        submissionIds: new Set(),
+        submissions: 0,
+        interviews: 0,
+        interviewedIds: new Set(),
+        selectedIds: new Set(),
+        joinedIds: new Set(),
+        offerTotalIds: new Set(),
+        offerAcceptedIds: new Set(),
+        matchScores: [],
+        timeToHireDaysList: [],
+        realizedRevenue: 0,
+        pipelineRevenue: 0,
+      };
+      buckets.set(key, entry);
     }
     return entry;
   };
 
-  for (const c of repo.candidates) {
-    const entry = ensureSrc(c.source);
-    entry.applications += 1;
-    if (c.hrVerified) entry.screened += 1;
-    const apps = repo.applications.filter((a) => a.candidateId === c.id);
-    if (apps.some((a) => ['screened', 'shortlisted', 'interview', 'assessment', 'offer', 'hired'].includes(a.stage))) {
-      if (!c.hrVerified) entry.screened += 1;
-    }
-    if (apps.some((a) => ['shortlisted', 'interview', 'assessment', 'offer', 'hired'].includes(a.stage))) {
-      entry.shortlisted += 1;
-    }
-  }
-  for (const s of repo.clientSubmissions) {
-    const entry = ensureSrc(s.candidateSource);
-    entry.submissions += 1;
-    if (['shortlisted', 'interview_scheduled', 'selected'].includes(s.status)) entry.shortlisted += 1;
-    if (s.status === 'selected') entry.selected += 1;
-  }
-  for (const i of repo.clientInterviews) {
-    if (i.status === 'cancelled') continue;
-    ensureSrc(i.candidateSource).interviews += 1;
-  }
-  for (const o of repo.offerOnboardings) {
-    if (o.stage === 'joining_confirmed') ensureSrc(o.candidateSource).joined += 1;
+  // Seed all configured source channels so Focus 4 always appear even with zero records in a narrow period
+  for (const b of repo.sourceChannelBudgets) {
+    ensureBucket(b.source);
   }
 
-  const sourceBreakdown = Array.from(sourceMap.entries())
-    .map(([source, v]) => ({
-      source,
-      ...v,
-      conversionRate: v.applications > 0 ? Math.round(((v.selected + v.joined) / Math.max(1, v.applications * 2)) * 100) : 0,
-    }))
-    .sort((a, b) => b.applications - a.applications);
+  const reqBillingMap = new Map<string, number>();
+  for (const r of repo.clientRequirements) {
+    reqBillingMap.set(r.id, r.billingRateMonthly);
+  }
+
+  const defaultHireRevenue = (src: CandidateSourcePlatform): number =>
+    budgetMap.get(src)?.avgPlacementRevenue || 350000;
+
+  for (const c of filteredCandidates) {
+    const entry = ensureBucket(c.source);
+    entry.applications += 1;
+    if (c.hrVerified) entry.screenedIds.add(c.id);
+
+    const candApps = filteredApps.filter((a) => a.candidateId === c.id);
+    for (const a of candApps) {
+      if (a.matching?.matchPercentage) entry.matchScores.push(a.matching.matchPercentage);
+      if (['screened', 'shortlisted', 'interview', 'assessment', 'offer', 'hired'].includes(a.stage)) {
+        entry.screenedIds.add(c.id);
+      }
+      if (['shortlisted', 'interview', 'assessment', 'offer', 'hired'].includes(a.stage)) {
+        entry.shortlistedIds.add(c.id);
+      }
+      if (['interview', 'assessment', 'offer', 'hired'].includes(a.stage)) {
+        entry.interviewedIds.add(c.id);
+      }
+      if (a.stage === 'offer') {
+        entry.offerTotalIds.add(c.id);
+        entry.selectedIds.add(c.id);
+      }
+      if (a.stage === 'hired') {
+        entry.offerTotalIds.add(c.id);
+        entry.offerAcceptedIds.add(c.id);
+        entry.joinedIds.add(c.id);
+      }
+    }
+  }
+
+  for (const s of filteredSubmissions) {
+    const entry = ensureBucket(s.candidateSource);
+    entry.submissions += 1;
+    entry.submissionIds.add(s.candidateId);
+    entry.screenedIds.add(s.candidateId);
+    entry.matchScores.push(s.matchScore);
+    if (['shortlisted', 'interview_scheduled', 'selected'].includes(s.status)) {
+      entry.shortlistedIds.add(s.candidateId);
+    }
+    if (s.status === 'interview_scheduled') entry.interviewedIds.add(s.candidateId);
+    if (s.status === 'selected') {
+      entry.selectedIds.add(s.candidateId);
+      const reqRev = reqBillingMap.get(s.requirementId);
+      if (reqRev && reqRev > 0) {
+        // Annualized consultancy margin attribution (approx 1 month billing equivalent placement fee)
+        entry.pipelineRevenue += reqRev;
+      } else {
+        entry.pipelineRevenue += defaultHireRevenue(entry.source);
+      }
+    }
+  }
+
+  for (const i of filteredInterviews) {
+    const entry = ensureBucket(i.candidateSource);
+    entry.interviews += 1;
+    entry.interviewedIds.add(i.candidateId);
+    entry.shortlistedIds.add(i.candidateId);
+  }
+
+  // Also count native HR interviews for time/conversion accuracy
+  for (const i of repo.interviews) {
+    if (i.status === 'cancelled' || !inWindow(i.scheduledDate)) continue;
+    const cand = repo.candidates.find((c) => c.id === i.candidateId);
+    if (!cand) continue;
+    const entry = ensureBucket(cand.source);
+    if (!entry.interviewedIds.has(cand.id)) {
+      entry.interviews += 1;
+      entry.interviewedIds.add(cand.id);
+    }
+  }
+
+  const realizedHireCandidatesBySource = new Map<CandidateSourcePlatform, Set<string>>();
+  for (const o of filteredOnboardings) {
+    const entry = ensureBucket(o.candidateSource);
+    entry.offerTotalIds.add(o.candidateId);
+    if (['offer_accepted', 'bgv', 'documents_pending', 'onboarding', 'joining_confirmed'].includes(o.stage)) {
+      entry.offerAcceptedIds.add(o.candidateId);
+    }
+    const cand = repo.candidates.find((c) => c.id === o.candidateId);
+    if (cand) {
+      const days = Math.max(
+        1,
+        Math.round((new Date(o.createdAt).getTime() - new Date(cand.createdAt).getTime()) / 86_400_000)
+      );
+      entry.timeToHireDaysList.push(days);
+    }
+    if (o.stage === 'joining_confirmed') {
+      entry.joinedIds.add(o.candidateId);
+      let set = realizedHireCandidatesBySource.get(entry.source);
+      if (!set) {
+        set = new Set();
+        realizedHireCandidatesBySource.set(entry.source, set);
+      }
+      set.add(o.candidateId);
+      const reqRev = reqBillingMap.get(o.requirementId);
+      entry.realizedRevenue += reqRev && reqRev > 0 ? Math.round(reqRev * 1.15) : defaultHireRevenue(entry.source);
+    }
+  }
+
+  // Attribute joined revenue for native HR hires not already in client onboardings
+  for (const [src, b] of buckets.entries()) {
+    const alreadyCounted = realizedHireCandidatesBySource.get(src) || new Set<string>();
+    for (const cid of b.joinedIds) {
+      if (!alreadyCounted.has(cid)) {
+        b.realizedRevenue += defaultHireRevenue(src);
+      }
+    }
+  }
+
+  const sourceBreakdown: SourceRoiRow[] = Array.from(buckets.values())
+    .map((v) => {
+      const budget = budgetMap.get(v.source);
+      const baseSpend = Math.round((budget?.annualBudget || 0) * budgetFactor);
+      const referralBonusCommit =
+        v.source === 'Employee Referral' && repo.referralRewardPolicy.enabled
+          ? filteredReferrals.filter((r) => ['eligible', 'approved', 'paid', 'joined'].includes(r.status)).length *
+            (repo.referralRewardPolicy.defaultRewardAmount || 0)
+          : 0;
+      const spend = Math.max(baseSpend, referralBonusCommit);
+      const targetCph = budget?.targetCph || 70000;
+      const costType = budget?.costType || 'internal_ops';
+
+      const screened = v.screenedIds.size;
+      const shortlisted = v.shortlistedIds.size;
+      const selected = v.selectedIds.size;
+      const joined = v.joinedIds.size;
+      const uniqueHires = new Set<string>([...v.joinedIds, ...v.selectedIds]).size;
+
+      // Active revenue includes confirmed joined revenue plus 60% probability-weighted selected pipeline
+      const weightedPipeline = Math.round(v.pipelineRevenue * 0.6);
+      const attributedRevenue = Math.max(v.realizedRevenue, v.realizedRevenue + (joined === 0 ? weightedPipeline : 0));
+      const netValue = attributedRevenue - spend;
+      const roiPercent =
+        spend > 0 ? Math.round(((attributedRevenue - spend) / spend) * 100) : attributedRevenue > 0 ? 100 : 0;
+
+      const conversionRate = v.applications > 0 ? Math.round((uniqueHires / v.applications) * 100) : 0;
+      const appToScreenRate = v.applications > 0 ? Math.round((screened / v.applications) * 100) : 0;
+      const screenToInterviewRate =
+        screened > 0 ? Math.round((v.interviewedIds.size / screened) * 100) : 0;
+      const interviewToSelectRate =
+        v.interviewedIds.size > 0 ? Math.round((uniqueHires / v.interviewedIds.size) * 100) : 0;
+      const selectToJoinRate = uniqueHires > 0 ? Math.round((joined / uniqueHires) * 100) : 0;
+      const offerAcceptance =
+        v.offerTotalIds.size > 0 ? Math.round((v.offerAcceptedIds.size / v.offerTotalIds.size) * 100) : 0;
+
+      const avgMatchScore =
+        v.matchScores.length > 0
+          ? Math.round(v.matchScores.reduce((a, b) => a + b, 0) / v.matchScores.length)
+          : 0;
+      const avgSrcTth =
+        v.timeToHireDaysList.length > 0
+          ? Math.round(v.timeToHireDaysList.reduce((a, b) => a + b, 0) / v.timeToHireDaysList.length)
+          : uniqueHires > 0
+            ? avgTimeToHireDays || 16
+            : 0;
+
+      const costPerApplication = v.applications > 0 ? Math.round(spend / v.applications) : 0;
+      const qualifiedCount = Math.max(screened, shortlisted);
+      const costPerQualified = qualifiedCount > 0 ? Math.round(spend / qualifiedCount) : 0;
+      const costPerHire = uniqueHires > 0 ? Math.round(spend / uniqueHires) : 0;
+      const revenuePerCandidate = v.applications > 0 ? Math.round(attributedRevenue / v.applications) : 0;
+
+      let performanceStatus: SourceRoiRow['performanceStatus'] = 'no_hires';
+      if (uniqueHires > 0) {
+        if (roiPercent >= 180 && costPerHire <= targetCph) performanceStatus = 'above_target';
+        else if (roiPercent >= 40) performanceStatus = 'on_track';
+        else performanceStatus = 'needs_review';
+      } else if (v.applications > 0 && spend > targetCph * 0.8) {
+        performanceStatus = 'needs_review';
+      }
+
+      return {
+        source: v.source,
+        isFocusChannel: FOCUS_SOURCE_PLATFORMS.includes(v.source),
+        applications: v.applications,
+        screened,
+        shortlisted,
+        submissions: v.submissions,
+        interviews: v.interviews,
+        selected,
+        joined,
+        hiresCount: uniqueHires,
+        conversionRate,
+        appToScreenRate,
+        screenToInterviewRate,
+        interviewToSelectRate,
+        selectToJoinRate,
+        offerAcceptanceRate: offerAcceptance,
+        avgMatchScore,
+        avgTimeToHireDays: avgSrcTth,
+        costType,
+        spend,
+        costPerApplication,
+        costPerQualified,
+        costPerHire,
+        targetCph,
+        attributedRevenue,
+        pipelineRevenue: v.pipelineRevenue,
+        netValue,
+        roiPercent,
+        revenuePerCandidate,
+        performanceStatus,
+      };
+    })
+    .sort((a, b) => {
+      if (a.isFocusChannel !== b.isFocusChannel) return a.isFocusChannel ? -1 : 1;
+      if (b.roiPercent !== a.roiPercent) return b.roiPercent - a.roiPercent;
+      return b.applications - a.applications;
+    });
+
+  const totalSpend = sourceBreakdown.reduce((a, r) => a + r.spend, 0);
+  const totalAttributedRevenue = sourceBreakdown.reduce((a, r) => a + r.attributedRevenue, 0);
+  const totalPipelineRevenue = sourceBreakdown.reduce((a, r) => a + r.pipelineRevenue, 0);
+  const netReturnValue = totalAttributedRevenue - totalSpend;
+  const totalUniqueHires = sourceBreakdown.reduce((a, r) => a + r.hiresCount, 0);
+  const blendedRoiPercent =
+    totalSpend > 0 ? Math.round(((totalAttributedRevenue - totalSpend) / totalSpend) * 100) : 0;
+  const blendedCostPerHire = totalUniqueHires > 0 ? Math.round(totalSpend / totalUniqueHires) : 0;
+  const blendedCostPerApplication = totalCandidates > 0 ? Math.round(totalSpend / totalCandidates) : 0;
+  const overallAppToHireRate = totalCandidates > 0 ? Math.round((totalUniqueHires / totalCandidates) * 100) : 0;
+
+  const activeRows = sourceBreakdown.filter((r) => r.applications > 0 || r.hiresCount > 0);
+  const topRoiSource =
+    [...activeRows].sort((a, b) => b.roiPercent - a.roiPercent)[0]?.source || '—';
+  const topConversionSource =
+    [...activeRows].sort((a, b) => b.conversionRate - a.conversionRate)[0]?.source || '—';
+  const withHires = sourceBreakdown.filter((r) => r.hiresCount > 0 && r.costPerHire > 0);
+  const lowestCphSource =
+    [...withHires].sort((a, b) => a.costPerHire - b.costPerHire)[0]?.source || '—';
+
+  // Build 6-month cohort trend (Dec = live repository counts; Jul–Nov = deterministic cohort baseline scaled by live budgets)
+  const monthlySpendTotal = Math.round(
+    repo.sourceChannelBudgets.reduce((acc, b) => acc + b.annualBudget / 12, 0)
+  );
+  const srcCount = (src: CandidateSourcePlatform) =>
+    sourceBreakdown.find((r) => r.source === src)?.applications || 0;
+  const decLinkedIn = Math.max(srcCount('LinkedIn'), 0);
+  const decIndeed = Math.max(srcCount('Indeed'), 0);
+  const decNaukri = Math.max(srcCount('Naukri'), 0);
+  const decRef = Math.max(srcCount('Employee Referral'), 0);
+  const decOther = Math.max(0, totalCandidates - (decLinkedIn + decIndeed + decNaukri + decRef));
+
+  const monthSpecs = [
+    { month: 'Jul', li: 14, ind: 10, nk: 12, rf: 5, oth: 9, hires: 3, spendFactor: 0.92, roi: 112 },
+    { month: 'Aug', li: 18, ind: 12, nk: 14, rf: 7, oth: 11, hires: 4, spendFactor: 0.95, roi: 138 },
+    { month: 'Sep', li: 21, ind: 11, nk: 16, rf: 9, oth: 12, hires: 5, spendFactor: 0.98, roi: 164 },
+    { month: 'Oct', li: 23, ind: 15, nk: 18, rf: 10, oth: 13, hires: 5, spendFactor: 1.0, roi: 156 },
+    { month: 'Nov', li: 26, ind: 14, nk: 21, rf: 13, oth: 14, hires: 7, spendFactor: 1.04, roi: 194 },
+  ];
+  const monthlyTrend: SourceMonthlyTrendPoint[] = [
+    ...monthSpecs.map((m) => ({
+      month: m.month,
+      LinkedIn: m.li,
+      Indeed: m.ind,
+      Naukri: m.nk,
+      'Employee Referral': m.rf,
+      Other: m.oth,
+      totalApplications: m.li + m.ind + m.nk + m.rf + m.oth,
+      totalHires: m.hires,
+      spend: Math.round(monthlySpendTotal * m.spendFactor),
+      roiPercent: m.roi,
+    })),
+    {
+      month: 'Dec (Live)',
+      LinkedIn: decLinkedIn,
+      Indeed: decIndeed,
+      Naukri: decNaukri,
+      'Employee Referral': decRef,
+      Other: decOther,
+      totalApplications: totalCandidates,
+      totalHires: totalUniqueHires,
+      spend: monthlySpendTotal,
+      roiPercent: blendedRoiPercent,
+    },
+  ];
+
+  // Dynamic, grounded recommendations derived directly from computed metrics
+  const insights: SourceAnalyticsInsight[] = [];
+  const bestRoiRow = [...activeRows].sort((a, b) => b.roiPercent - a.roiPercent)[0];
+  if (bestRoiRow && bestRoiRow.roiPercent > 0) {
+    insights.push({
+      id: 'ins_top_roi',
+      kind: 'positive',
+      source: bestRoiRow.source,
+      title: `${bestRoiRow.source} delivers the strongest ROI (${bestRoiRow.roiPercent}%)`,
+      detail: `${bestRoiRow.hiresCount} hire(s) from ${bestRoiRow.applications} applicant(s) with ₹${bestRoiRow.netValue.toLocaleString('en-IN')} net attributed value.`,
+    });
+  }
+  const refRow = sourceBreakdown.find((r) => r.source === 'Employee Referral');
+  if (refRow && !repo.referralRewardPolicy.enabled) {
+    insights.push({
+      id: 'ins_ref_policy',
+      kind: 'opportunity',
+      source: 'Employee Referral',
+      title: 'Referral reward policy is currently paused',
+      detail: `Referrals already hold a ${refRow.conversionRate}% conversion rate. Admin can enable incentives under Acquisition → Referrals to scale volume.`,
+    });
+  }
+  const reviewRow = sourceBreakdown.find((r) => r.performanceStatus === 'needs_review');
+  if (reviewRow) {
+    insights.push({
+      id: 'ins_review_spend',
+      kind: 'warning',
+      source: reviewRow.source,
+      title: `Review ${reviewRow.source} spend efficiency`,
+      detail:
+        reviewRow.hiresCount === 0
+          ? `₹${reviewRow.spend.toLocaleString('en-IN')} allocated for ${period.toUpperCase()} with 0 confirmed hires yet; audit role targeting before renewal.`
+          : `Cost per hire (₹${reviewRow.costPerHire.toLocaleString('en-IN')}) exceeds target benchmark (₹${reviewRow.targetCph.toLocaleString('en-IN')}).`,
+    });
+  } else if (withHires.length > 0) {
+    const lowRow = withHires.find((r) => r.source === lowestCphSource) || withHires[0];
+    insights.push({
+      id: 'ins_lowest_cph',
+      kind: 'opportunity',
+      source: lowRow.source,
+      title: `${lowRow.source} has the lowest cost per hire`,
+      detail: `₹${lowRow.costPerHire.toLocaleString('en-IN')} per hire vs ₹${lowRow.targetCph.toLocaleString('en-IN')} benchmark — strong candidate for incremental budget.`,
+    });
+  }
 
   const refCounts = new Map<string, number>();
-  for (const r of repo.referrals) {
+  for (const r of filteredReferrals) {
     const label = r.status.replace(/_/g, ' ');
     refCounts.set(label, (refCounts.get(label) || 0) + 1);
   }
   const referralFunnel = Array.from(refCounts.entries()).map(([status, count]) => ({ status, count }));
 
   const subCounts = new Map<string, number>();
-  for (const s of repo.clientSubmissions) {
+  for (const s of filteredSubmissions) {
     const label = s.status.replace(/_/g, ' ');
     subCounts.set(label, (subCounts.get(label) || 0) + 1);
   }
   const submissionStatusBreakdown = Array.from(subCounts.entries()).map(([status, count]) => ({ status, count }));
 
   return {
+    period,
+    currency: 'INR',
     kpis: {
       totalCandidates,
       totalReferrals,
@@ -5028,8 +6542,22 @@ function buildAcquisitionAnalytics(): AcquisitionAnalytics {
       interviewToSelectionRatio,
       offerAcceptanceRate,
       avgTimeToHireDays,
+      totalSpend,
+      totalAttributedRevenue,
+      totalPipelineRevenue,
+      netReturnValue,
+      blendedRoiPercent,
+      blendedCostPerHire,
+      blendedCostPerApplication,
+      overallAppToHireRate,
+      topRoiSource,
+      topConversionSource,
+      lowestCphSource,
     },
     sourceBreakdown,
+    monthlyTrend,
+    channelBudgets: repo.sourceChannelBudgets,
+    insights,
     referralFunnel,
     submissionStatusBreakdown,
   };
@@ -6048,9 +7576,1098 @@ app.post('/api/acquisition/convert', requireAuth, requireConsultancyPortal, requ
   res.status(201).json({ conversion, employee: newEmployee });
 });
 
-app.get('/api/acquisition/analytics', requireAuth, requireConsultancyPortal, requirePermission('candidates:view'), (_req, res) => {
-  res.json(buildAcquisitionAnalytics());
+app.get('/api/acquisition/analytics', requireAuth, requireConsultancyPortal, requirePermission('candidates:view'), (req, res) => {
+  const period = parseAnalyticsPeriod(req.query.period);
+  res.json(buildAcquisitionAnalytics(period));
 });
+
+const updateSourceBudgetSchema = z.object({
+  annualBudget: z.number().min(0).max(500_000_000),
+  avgPlacementRevenue: z.number().min(0).max(50_000_000),
+  targetCph: z.number().min(0).max(10_000_000),
+  costType: z.enum(['subscription', 'pay_per_click', 'referral_bonus', 'agency_fee', 'internal_ops']).optional(),
+  notes: z.string().max(400).optional(),
+});
+
+app.patch(
+  '/api/acquisition/analytics/budgets/:source',
+  requireAuth,
+  requireConsultancyPortal,
+  requirePermission('analytics:platform'),
+  (req, res) => {
+    const authed = req as typeof req & { user: PublicUser };
+    const rawSource = decodeURIComponent(String(req.params.source || ''));
+    const normalized = normalizeCandidateSource(rawSource);
+    const parsed = updateSourceBudgetSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid budget payload.' });
+      return;
+    }
+    const existing = repo.sourceChannelBudgets.find((b) => b.source === normalized);
+    if (!existing) {
+      res.status(404).json({ error: `Unknown source channel: ${rawSource}` });
+      return;
+    }
+    existing.annualBudget = Math.round(parsed.data.annualBudget);
+    existing.avgPlacementRevenue = Math.round(parsed.data.avgPlacementRevenue);
+    existing.targetCph = Math.round(parsed.data.targetCph);
+    if (parsed.data.costType) existing.costType = parsed.data.costType;
+    if (parsed.data.notes !== undefined) existing.notes = parsed.data.notes;
+    existing.updatedByName = authed.user.name;
+    existing.updatedAt = new Date().toISOString();
+
+    addAudit(
+      { id: authed.user.id, name: authed.user.name, portal: authed.user.portal },
+      'source_budget.updated',
+      'analytics',
+      normalized,
+      `Updated ${normalized} annual budget to ₹${existing.annualBudget.toLocaleString('en-IN')}, target CPH ₹${existing.targetCph.toLocaleString('en-IN')}`
+    );
+    notifyConsultancyPortals(authed.user.name, `Updated ${normalized} channel ROI budget`, normalized);
+    res.json({ budget: existing, analytics: buildAcquisitionAnalytics(parseAnalyticsPeriod(req.query.period)) });
+  }
+);
+
+app.get(
+  '/api/acquisition/analytics/export',
+  requireAuth,
+  requireConsultancyPortal,
+  requirePermission('candidates:view'),
+  (req, res) => {
+    const period = parseAnalyticsPeriod(req.query.period);
+    const analytics = buildAcquisitionAnalytics(period);
+    const headers = [
+      'Source',
+      'Core Channel',
+      'Applications',
+      'Screened',
+      'Shortlisted',
+      'Submissions',
+      'Interviews',
+      'Selected',
+      'Joined',
+      'Total Hires',
+      'Conversion Rate (%)',
+      'App to Screen (%)',
+      'Screen to Interview (%)',
+      'Interview to Select (%)',
+      'Offer Acceptance (%)',
+      'Avg Match Score (%)',
+      'Avg Time to Hire (Days)',
+      'Cost Type',
+      'Spend (INR)',
+      'Cost Per Application (INR)',
+      'Cost Per Hire (INR)',
+      'Target CPH (INR)',
+      'Attributed Revenue (INR)',
+      'Net Value (INR)',
+      'ROI (%)',
+      'Status',
+    ];
+    const lines = [headers.map(escapeCsvCell).join(',')];
+    for (const r of analytics.sourceBreakdown) {
+      lines.push(
+        [
+          r.source,
+          r.isFocusChannel ? 'Yes' : 'No',
+          r.applications,
+          r.screened,
+          r.shortlisted,
+          r.submissions,
+          r.interviews,
+          r.selected,
+          r.joined,
+          r.hiresCount,
+          r.conversionRate,
+          r.appToScreenRate,
+          r.screenToInterviewRate,
+          r.interviewToSelectRate,
+          r.offerAcceptanceRate,
+          r.avgMatchScore,
+          r.avgTimeToHireDays,
+          r.costType,
+          r.spend,
+          r.costPerApplication,
+          r.costPerHire,
+          r.targetCph,
+          r.attributedRevenue,
+          r.netValue,
+          r.roiPercent,
+          r.performanceStatus,
+        ]
+          .map(escapeCsvCell)
+          .join(',')
+      );
+    }
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="nakshatara-source-roi-${period}.csv"`);
+    res.send(lines.join('\n'));
+  }
+);
+
+// ---------------------------------------------------------------------------
+// REAL-TIME ID VERIFICATION, PROCTORING, LOCKDOWN & ADAPTIVE AI INTERVIEWS
+// ---------------------------------------------------------------------------
+
+const ID_PROOF_TYPES = [
+  'aadhaar_masked',
+  'passport',
+  'driving_license',
+  'pan_card',
+  'govt_employee_id',
+  'college_id',
+] as const;
+
+const VIOLATION_TYPES = [
+  'tab_switch',
+  'window_blur',
+  'fullscreen_exit',
+  'no_face',
+  'multiple_faces',
+  'looking_away',
+  'phone_or_object_detected',
+  'copy_paste_attempt',
+  'right_click_attempt',
+  'shortcut_blocked',
+  'audio_anomaly',
+  'camera_blocked',
+  'face_mismatch',
+  'devtools_heuristic',
+] as const;
+
+function getOwnedProctorSession(sessionId: string, candidateId: string): ProctoredInterviewSession | null {
+  const s = repo.proctoredSessions.find((item) => item.id === sessionId);
+  if (!s || s.candidateId !== candidateId) return null;
+  return s;
+}
+
+function summarizeSessionForBroadcast(s: ProctoredInterviewSession) {
+  return {
+    id: s.id,
+    sessionCode: s.sessionCode,
+    candidateName: s.candidateName,
+    jobTitle: s.jobTitle,
+    status: s.status,
+    trustScore: s.trustScore,
+    strikeCount: s.strikeCount,
+    maxStrikes: s.maxStrikes,
+    adaptiveDifficulty: s.adaptiveDifficulty,
+    liveTelemetry: s.liveTelemetry,
+    violationCount: s.violations.length,
+    updatedAt: s.updatedAt,
+  };
+}
+
+app.get('/api/proctored/candidate/sessions', requireAuth, requirePortal('candidate'), (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const cand = getCandidateForUser(authed.user);
+  const sessions = repo.proctoredSessions
+    .filter((s) => s.candidateId === cand.id)
+    .sort((a, b) => (b.createdAt > a.createdAt ? 1 : -1));
+  const scheduledInterviews = repo.interviews
+    .filter((i) => i.candidateId === cand.id && i.status === 'scheduled')
+    .map(({ feedback: _f, rating: _r, ...safe }) => safe);
+  res.json({ sessions, scheduledInterviews });
+});
+
+app.post('/api/proctored/candidate/sessions', requireAuth, requirePortal('candidate'), (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const cand = getCandidateForUser(authed.user);
+  const schema = z.object({
+    interviewId: z.string().optional(),
+    jobId: z.string().optional(),
+    jobTitle: z.string().min(2).max(140).optional(),
+    totalQuestions: z.number().int().min(3).max(8).default(4),
+    maxStrikes: z.number().int().min(2).max(5).default(3),
+    startingDifficulty: z.enum(['foundational', 'standard', 'senior', 'staff']).default('standard'),
+    consentAccepted: z.boolean(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid session setup.' });
+    return;
+  }
+  if (!parsed.data.consentAccepted) {
+    res.status(400).json({ error: 'Explicit camera, microphone, ID verification, and proctoring consent is required.' });
+    return;
+  }
+
+  const matchedInterview = parsed.data.interviewId
+    ? repo.interviews.find((i) => i.id === parsed.data.interviewId && i.candidateId === cand.id)
+    : undefined;
+  const matchedJob = parsed.data.jobId ? repo.jobs.find((j) => j.id === parsed.data.jobId) : undefined;
+  const jobTitle = matchedInterview?.jobTitle || matchedJob?.title || parsed.data.jobTitle || 'Senior Software Engineer';
+
+  const now = new Date().toISOString();
+  const session: ProctoredInterviewSession = {
+    id: `proc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    organisationId: repo.organisation.id,
+    interviewId: matchedInterview?.id,
+    jobId: matchedJob?.id,
+    jobTitle,
+    candidateId: cand.id,
+    candidateName: cand.name,
+    candidateEmail: cand.email,
+    sessionCode: generateSessionCode(),
+    status: 'identity_pending',
+    lockdownMode: true,
+    adaptiveDifficulty: parsed.data.startingDifficulty,
+    totalQuestions: parsed.data.totalQuestions,
+    maxStrikes: parsed.data.maxStrikes,
+    strikeCount: 0,
+    trustScore: 100,
+    consentAccepted: true,
+    consentAcceptedAt: now,
+    frameAuditCount: 0,
+    turns: [],
+    violations: [],
+    liveWarnings: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  repo.proctoredSessions.unshift(session);
+  addAudit(
+    { id: authed.user.id, name: authed.user.name, portal: 'candidate' },
+    'proctored_session.created',
+    'proctored_interview',
+    session.id,
+    `Created proctored AI interview session ${session.sessionCode} for ${jobTitle}`
+  );
+  realtimeHub.broadcastToPortal('hr', 'proctor:update', { session: summarizeSessionForBroadcast(session) });
+  res.status(201).json({ session });
+});
+
+app.post('/api/proctored/candidate/sessions/:id/verify-id', requireAuth, requirePortal('candidate'), async (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const cand = getCandidateForUser(authed.user);
+  const session = getOwnedProctorSession(req.params.id, cand.id);
+  if (!session) {
+    res.status(404).json({ error: 'Proctored session not found.' });
+    return;
+  }
+
+  const schema = z.object({
+    idType: z.enum(ID_PROOF_TYPES),
+    declaredIdNumber: z.string().min(4).max(40),
+    idImageDataUrl: z.string().optional(),
+    selfieDataUrl: z.string().optional(),
+    mode: z.enum(['gemini_vision', 'manual_hr_review']).default('gemini_vision'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid ID verification payload.' });
+    return;
+  }
+
+  const maskedTail = maskIdNumber(parsed.data.declaredIdNumber);
+  const idParsed = parsed.data.idImageDataUrl ? parseDataUrlImage(parsed.data.idImageDataUrl) : null;
+  const selfieParsed = parsed.data.selfieDataUrl ? parseDataUrlImage(parsed.data.selfieDataUrl) : null;
+
+  if (parsed.data.mode === 'gemini_vision') {
+    if (!idParsed || !selfieParsed) {
+      res.status(400).json({ error: 'Both a clear ID proof image and a live webcam selfie (JPEG/PNG/WebP) are required.' });
+      return;
+    }
+    try {
+      const visionResult = await verifyIdProofAndFaceWithGemini({
+        candidateName: session.candidateName,
+        idType: parsed.data.idType,
+        declaredIdNumber: parsed.data.declaredIdNumber,
+        idImageBase64: idParsed.base64,
+        idMimeType: idParsed.mimeType,
+        selfieBase64: selfieParsed.base64,
+        selfieMimeType: selfieParsed.mimeType,
+      });
+
+      session.idVerification = {
+        idType: parsed.data.idType,
+        declaredIdNumberMasked: maskedTail,
+        ...visionResult,
+        verificationMode: 'gemini_vision',
+        idCardThumbnailUrl: parsed.data.idImageDataUrl,
+        selfieThumbnailUrl: parsed.data.selfieDataUrl,
+        hrOverrideStatus: visionResult.aiRecommendation === 'approved_for_entry' ? 'pending' : 'flagged',
+        verifiedAt: new Date().toISOString(),
+      };
+      session.updatedAt = new Date().toISOString();
+
+      if (visionResult.faceMatchVerdict === 'mismatch') {
+        const penalty = computeUpdatedTrustScore(session.trustScore, 'face_mismatch');
+        session.trustScore = penalty.trustScoreAfter;
+        session.violations.unshift({
+          id: `viol_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          sessionId: session.id,
+          type: 'face_mismatch',
+          severity: 'critical',
+          description: `ID portrait vs live selfie mismatch (${visionResult.faceMatchConfidence}% confidence). Flagged for HR review.`,
+          strikeCountAfter: session.strikeCount,
+          trustScoreAfter: session.trustScore,
+          timestamp: new Date().toISOString(),
+        });
+      }
+
+      realtimeHub.broadcastToPortal('hr', 'proctor:update', { session: summarizeSessionForBroadcast(session) });
+      addAudit(
+        { id: authed.user.id, name: authed.user.name, portal: 'candidate' },
+        'proctored_session.id_verified',
+        'proctored_interview',
+        session.id,
+        `ID proof submitted (${parsed.data.idType}, AI verdict: ${visionResult.aiRecommendation}, match ${visionResult.faceMatchConfidence}%)`
+      );
+      res.json({ session, idVerification: session.idVerification });
+    } catch (err) {
+      const status = (err as Error & { statusCode?: number }).statusCode || 502;
+      res.status(status).json({ error: (err as Error).message || 'AI ID verification failed.' });
+    }
+    return;
+  }
+
+  // Manual HR Review Queue path (when candidate prefers human check or AI Vision key isn't available)
+  session.idVerification = {
+    idType: parsed.data.idType,
+    declaredIdNumberMasked: maskedTail,
+    extractedName: session.candidateName,
+    detectedIdType: parsed.data.idType.replace(/_/g, ' '),
+    maskedIdNumber: maskedTail,
+    isValidIdDocument: true,
+    hasPortraitPhoto: Boolean(idParsed),
+    nameMatchesCandidate: true,
+    faceMatchConfidence: 0,
+    faceMatchVerdict: 'review_needed',
+    glareOrBlurScore: 70,
+    tamperSignals: [],
+    aiRecommendation: 'hr_manual_review',
+    aiRationale: 'Submitted with masked ID reference for human HR identity verification review.',
+    verificationMode: 'manual_hr_review',
+    idCardThumbnailUrl: idParsed ? parsed.data.idImageDataUrl : undefined,
+    selfieThumbnailUrl: selfieParsed ? parsed.data.selfieDataUrl : undefined,
+    hrOverrideStatus: 'pending',
+    verifiedAt: new Date().toISOString(),
+  };
+  session.updatedAt = new Date().toISOString();
+  realtimeHub.broadcastToPortal('hr', 'proctor:update', { session: summarizeSessionForBroadcast(session) });
+  res.json({ session, idVerification: session.idVerification });
+});
+
+app.post('/api/proctored/candidate/sessions/:id/liveness', requireAuth, requirePortal('candidate'), (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const cand = getCandidateForUser(authed.user);
+  const session = getOwnedProctorSession(req.params.id, cand.id);
+  if (!session) {
+    res.status(404).json({ error: 'Proctored session not found.' });
+    return;
+  }
+
+  const schema = z.object({
+    centerHoldCompleted: z.boolean(),
+    turnLeftCompleted: z.boolean(),
+    turnRightCompleted: z.boolean(),
+    blinkOrMotionCompleted: z.boolean(),
+    livenessScore: z.number().min(0).max(100),
+    environmentCheck: z.object({
+      cameraOk: z.boolean(),
+      micOk: z.boolean(),
+      fullscreenReady: z.boolean(),
+      lightingScore: z.number().min(0).max(100),
+      noiseFloorLevel: z.number().min(0).max(100),
+      singleScreenConfirmed: z.boolean(),
+    }),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid liveness payload.' });
+    return;
+  }
+  const passed =
+    parsed.data.centerHoldCompleted &&
+    parsed.data.turnLeftCompleted &&
+    parsed.data.turnRightCompleted &&
+    parsed.data.blinkOrMotionCompleted;
+
+  const now = new Date().toISOString();
+  session.livenessCheck = {
+    passed,
+    centerHoldCompleted: parsed.data.centerHoldCompleted,
+    turnLeftCompleted: parsed.data.turnLeftCompleted,
+    turnRightCompleted: parsed.data.turnRightCompleted,
+    blinkOrMotionCompleted: parsed.data.blinkOrMotionCompleted,
+    livenessScore: Math.round(parsed.data.livenessScore),
+    completedAt: now,
+  };
+  session.environmentCheck = {
+    ...parsed.data.environmentCheck,
+    lightingScore: Math.round(parsed.data.environmentCheck.lightingScore),
+    noiseFloorLevel: Math.round(parsed.data.environmentCheck.noiseFloorLevel),
+    checkedAt: now,
+  };
+  if (session.idVerification && passed && session.environmentCheck.singleScreenConfirmed) {
+    session.status = 'ready';
+  }
+  session.updatedAt = now;
+  realtimeHub.broadcastToPortal('hr', 'proctor:update', { session: summarizeSessionForBroadcast(session) });
+  res.json({ session });
+});
+
+app.post('/api/proctored/candidate/sessions/:id/start', requireAuth, requirePortal('candidate'), async (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const cand = getCandidateForUser(authed.user);
+  const session = getOwnedProctorSession(req.params.id, cand.id);
+  if (!session) {
+    res.status(404).json({ error: 'Proctored session not found.' });
+    return;
+  }
+  if (!session.idVerification) {
+    res.status(400).json({ error: 'ID proof verification must be completed before starting.' });
+    return;
+  }
+
+  const job = session.jobId ? repo.jobs.find((j) => j.id === session.jobId) : undefined;
+  const skills = job?.requiredSkills || ['System Design', 'Problem Solving', 'Backend Architecture'];
+
+  if (session.turns.length === 0) {
+    try {
+      const q = await generateAdaptiveProctoredQuestion({
+        jobTitle: session.jobTitle,
+        jobSkills: skills,
+        difficulty: session.adaptiveDifficulty,
+        questionNumber: 1,
+        totalQuestions: session.totalQuestions,
+        previousTranscript: [],
+      });
+      session.turns.push({
+        turnNumber: 1,
+        question: q.question,
+        focusArea: q.focusArea,
+        difficulty: session.adaptiveDifficulty,
+        askedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      const status = (err as Error & { statusCode?: number }).statusCode || 502;
+      res.status(status).json({ error: (err as Error).message || 'Could not generate opening interview question.' });
+      return;
+    }
+
+    // Generate optional coding challenge asynchronously-safe before interview
+    try {
+      const cc = await generateCodingChallengeForRole({
+        jobTitle: session.jobTitle,
+        difficulty: session.adaptiveDifficulty,
+      });
+      session.codeChallenge = cc;
+    } catch {
+      // Coding sandbox stays optional if model times out
+    }
+  }
+
+  const now = new Date().toISOString();
+  session.status = 'live';
+  session.startedAt = session.startedAt || now;
+  session.updatedAt = now;
+
+  addAudit(
+    { id: authed.user.id, name: authed.user.name, portal: 'candidate' },
+    'proctored_session.started',
+    'proctored_interview',
+    session.id,
+    `Started locked proctored AI interview ${session.sessionCode}`
+  );
+  realtimeHub.recordActivity({
+    type: 'interview_scheduled',
+    actorName: session.candidateName,
+    actorPortal: 'candidate',
+    summary: `Entered locked AI Proctored Interview (${session.sessionCode}) for ${session.jobTitle}`,
+    entityId: session.id,
+  });
+  realtimeHub.broadcastToPortal('hr', 'proctor:update', { session: summarizeSessionForBroadcast(session) });
+  res.json({ session });
+});
+
+app.post('/api/proctored/candidate/sessions/:id/telemetry', requireAuth, requirePortal('candidate'), (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const cand = getCandidateForUser(authed.user);
+  const session = getOwnedProctorSession(req.params.id, cand.id);
+  if (!session) {
+    res.status(404).json({ error: 'Proctored session not found.' });
+    return;
+  }
+  const schema = z.object({
+    faceCount: z.number().int().min(0).max(10),
+    gazeStatus: z.enum(['center', 'left', 'right', 'down', 'up', 'off_frame']),
+    headPoseScore: z.number().min(0).max(100),
+    lightingScore: z.number().min(0).max(100),
+    audioLevel: z.number().min(0).max(100),
+    cameraBlocked: z.boolean(),
+    fullscreenActive: z.boolean(),
+    windowFocused: z.boolean(),
+    trackerMode: z.enum(['native_face_detector', 'cv_hybrid']),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid telemetry payload.' });
+    return;
+  }
+  session.liveTelemetry = { ...parsed.data, timestamp: new Date().toISOString() };
+  session.updatedAt = new Date().toISOString();
+  realtimeHub.broadcastToPortal('hr', 'proctor:update', { session: summarizeSessionForBroadcast(session) });
+  res.json({ ok: true, trustScore: session.trustScore, strikeCount: session.strikeCount, status: session.status });
+});
+
+app.post('/api/proctored/candidate/sessions/:id/violation', requireAuth, requirePortal('candidate'), (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const cand = getCandidateForUser(authed.user);
+  const session = getOwnedProctorSession(req.params.id, cand.id);
+  if (!session) {
+    res.status(404).json({ error: 'Proctored session not found.' });
+    return;
+  }
+  if (session.status === 'completed' || session.status === 'terminated_integrity') {
+    res.json({ session, ignored: true });
+    return;
+  }
+
+  const schema = z.object({
+    type: z.enum(VIOLATION_TYPES),
+    description: z.string().min(3).max(400).optional(),
+    snapshotDataUrl: z.string().optional(),
+    telemetry: z
+      .object({
+        faceCount: z.number().int().min(0).max(10).optional(),
+        gazeStatus: z.enum(['center', 'left', 'right', 'down', 'up', 'off_frame']).optional(),
+        audioLevel: z.number().min(0).max(100).optional(),
+        windowFocused: z.boolean().optional(),
+        fullscreenActive: z.boolean().optional(),
+      })
+      .optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid violation payload.' });
+    return;
+  }
+
+  const calc = computeUpdatedTrustScore(session.trustScore, parsed.data.type);
+  session.trustScore = calc.trustScoreAfter;
+  if (calc.countsAsStrike) {
+    session.strikeCount += 1;
+  }
+
+  const snapshotSafe = parsed.data.snapshotDataUrl && parseDataUrlImage(parsed.data.snapshotDataUrl)
+    ? parsed.data.snapshotDataUrl
+    : undefined;
+
+  const event: ProctorViolationEvent = {
+    id: `viol_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    sessionId: session.id,
+    type: parsed.data.type,
+    severity: calc.severity,
+    description: parsed.data.description || VIOLATION_POLICY[parsed.data.type].label,
+    strikeCountAfter: session.strikeCount,
+    trustScoreAfter: session.trustScore,
+    telemetry: parsed.data.telemetry,
+    snapshotDataUrl: snapshotSafe,
+    timestamp: new Date().toISOString(),
+  };
+
+  session.violations.unshift(event);
+  if (session.violations.length > 50) session.violations.length = 50;
+
+  if (session.strikeCount >= session.maxStrikes) {
+    session.status = 'terminated_integrity';
+    session.completedAt = new Date().toISOString();
+  } else if (calc.countsAsStrike) {
+    session.status = 'paused_violation';
+  }
+  session.updatedAt = new Date().toISOString();
+
+  // Notify HR & Admin live
+  realtimeHub.broadcastToPortal('hr', 'proctor:violation', {
+    session: summarizeSessionForBroadcast(session),
+    event: { ...event, snapshotDataUrl: undefined },
+  });
+  realtimeHub.broadcastToPortal('admin', 'proctor:violation', {
+    session: summarizeSessionForBroadcast(session),
+    event: { ...event, snapshotDataUrl: undefined },
+  });
+
+  if (calc.severity === 'high' || calc.severity === 'critical') {
+    const hrUsers = repo.users.filter((u) => u.portal === 'hr' && u.status === 'active');
+    for (const hr of hrUsers.slice(0, 3)) {
+      addNotification(
+        hr.id,
+        'hr',
+        'security',
+        `Proctor Alert: ${calc.label}`,
+        `${session.candidateName} (${session.sessionCode}) — Strike ${session.strikeCount}/${session.maxStrikes}, Trust ${session.trustScore}%`
+      );
+    }
+    addAudit(
+      { id: authed.user.id, name: authed.user.name, portal: 'candidate' },
+      `proctor.violation.${parsed.data.type}`,
+      'proctored_interview',
+      session.id,
+      event.description,
+      { strikeCount: session.strikeCount, trustScore: session.trustScore }
+    );
+  }
+
+  res.status(201).json({ session, event });
+});
+
+app.post('/api/proctored/candidate/sessions/:id/resume', requireAuth, requirePortal('candidate'), (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const cand = getCandidateForUser(authed.user);
+  const session = getOwnedProctorSession(req.params.id, cand.id);
+  if (!session) {
+    res.status(404).json({ error: 'Proctored session not found.' });
+    return;
+  }
+  if (session.status === 'terminated_integrity') {
+    res.status(403).json({ error: 'Maximum integrity strikes reached. Session is locked for HR review.' });
+    return;
+  }
+  session.status = 'live';
+  session.updatedAt = new Date().toISOString();
+  realtimeHub.broadcastToPortal('hr', 'proctor:update', { session: summarizeSessionForBroadcast(session) });
+  res.json({ session });
+});
+
+app.post('/api/proctored/candidate/sessions/:id/frame-audit', requireAuth, requirePortal('candidate'), async (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const cand = getCandidateForUser(authed.user);
+  const session = getOwnedProctorSession(req.params.id, cand.id);
+  if (!session) {
+    res.status(404).json({ error: 'Proctored session not found.' });
+    return;
+  }
+  const schema = z.object({ frameDataUrl: z.string().min(50) });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Webcam frame is required.' });
+    return;
+  }
+  const img = parseDataUrlImage(parsed.data.frameDataUrl);
+  if (!img) {
+    res.status(400).json({ error: 'Invalid image format or size (JPEG/PNG/WebP max ~2.5MB).' });
+    return;
+  }
+  try {
+    const audit = await analyzeProctorFrameWithGemini({
+      frameBase64: img.base64,
+      mimeType: img.mimeType,
+      jobTitle: session.jobTitle,
+    });
+    session.lastFrameAudit = audit;
+    session.frameAuditCount += 1;
+    session.updatedAt = new Date().toISOString();
+
+    let triggeredViolation: ProctorViolationEvent | null = null;
+    if (audit.flagged) {
+      const vType =
+        audit.suspiciousObjects.length > 0
+          ? 'phone_or_object_detected'
+          : audit.faceCount > 1
+            ? 'multiple_faces'
+            : audit.faceCount === 0
+              ? 'no_face'
+              : audit.attentionStatus === 'obstructed'
+                ? 'camera_blocked'
+                : 'looking_away';
+      const calc = computeUpdatedTrustScore(session.trustScore, vType);
+      session.trustScore = calc.trustScoreAfter;
+      if (calc.countsAsStrike) session.strikeCount += 1;
+      triggeredViolation = {
+        id: `viol_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        sessionId: session.id,
+        type: vType,
+        severity: calc.severity,
+        description: `AI Vision Scan: ${audit.summary}${audit.suspiciousObjects.length ? ` (Detected: ${audit.suspiciousObjects.join(', ')})` : ''}`,
+        strikeCountAfter: session.strikeCount,
+        trustScoreAfter: session.trustScore,
+        snapshotDataUrl: parsed.data.frameDataUrl,
+        timestamp: new Date().toISOString(),
+      };
+      session.violations.unshift(triggeredViolation);
+      if (session.strikeCount >= session.maxStrikes) {
+        session.status = 'terminated_integrity';
+        session.completedAt = new Date().toISOString();
+      } else if (calc.countsAsStrike) {
+        session.status = 'paused_violation';
+      }
+      realtimeHub.broadcastToPortal('hr', 'proctor:violation', {
+        session: summarizeSessionForBroadcast(session),
+        event: { ...triggeredViolation, snapshotDataUrl: undefined },
+      });
+    } else {
+      realtimeHub.broadcastToPortal('hr', 'proctor:update', { session: summarizeSessionForBroadcast(session) });
+    }
+
+    res.json({ session, audit, triggeredViolation });
+  } catch (err) {
+    const status = (err as Error & { statusCode?: number }).statusCode || 502;
+    res.status(status).json({ error: (err as Error).message || 'AI frame audit unavailable.' });
+  }
+});
+
+app.post('/api/proctored/candidate/sessions/:id/answer', requireAuth, requirePortal('candidate'), async (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const cand = getCandidateForUser(authed.user);
+  const session = getOwnedProctorSession(req.params.id, cand.id);
+  if (!session) {
+    res.status(404).json({ error: 'Proctored session not found.' });
+    return;
+  }
+  const schema = z.object({
+    answer: z.string().min(5).max(5000),
+    transcriptSource: z.enum(['web_speech', 'typed']).default('typed'),
+    elapsedSeconds: z.number().min(0).max(3600).default(30),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Please provide a fuller answer.' });
+    return;
+  }
+
+  const currentTurn = session.turns[session.turns.length - 1];
+  if (!currentTurn || currentTurn.candidateAnswer) {
+    res.status(400).json({ error: 'No pending interview question to answer.' });
+    return;
+  }
+
+  try {
+    const scored = await scoreProctoredAnswer({
+      jobTitle: session.jobTitle,
+      difficulty: currentTurn.difficulty,
+      question: currentTurn.question,
+      answer: parsed.data.answer,
+    });
+    currentTurn.candidateAnswer = parsed.data.answer;
+    currentTurn.transcriptSource = parsed.data.transcriptSource;
+    currentTurn.elapsedSeconds = Math.round(parsed.data.elapsedSeconds);
+    currentTurn.trustScoreAtTurn = session.trustScore;
+    currentTurn.aiScore = scored.aiScore;
+    currentTurn.technicalDepthScore = scored.technicalDepthScore;
+    currentTurn.communicationScore = scored.communicationScore;
+    currentTurn.evidenceNote = scored.evidenceNote;
+    currentTurn.answeredAt = new Date().toISOString();
+
+    const nextDifficulty = computeNextDifficulty(session.adaptiveDifficulty, scored.aiScore);
+    session.adaptiveDifficulty = nextDifficulty;
+
+    let nextQuestionGenerated = false;
+    if (session.turns.length < session.totalQuestions) {
+      const job = session.jobId ? repo.jobs.find((j) => j.id === session.jobId) : undefined;
+      const nextQ = await generateAdaptiveProctoredQuestion({
+        jobTitle: session.jobTitle,
+        jobSkills: job?.requiredSkills || ['System Design', 'Problem Solving', 'Architecture'],
+        difficulty: nextDifficulty,
+        questionNumber: session.turns.length + 1,
+        totalQuestions: session.totalQuestions,
+        previousTranscript: session.turns.map((t) => ({
+          question: t.question,
+          answer: t.candidateAnswer,
+          score: t.aiScore,
+        })),
+      });
+      session.turns.push({
+        turnNumber: session.turns.length + 1,
+        question: nextQ.question,
+        focusArea: nextQ.focusArea,
+        difficulty: nextDifficulty,
+        askedAt: new Date().toISOString(),
+      });
+      nextQuestionGenerated = true;
+    }
+
+    session.updatedAt = new Date().toISOString();
+    realtimeHub.broadcastToPortal('hr', 'proctor:update', { session: summarizeSessionForBroadcast(session) });
+    res.json({ session, scored, nextDifficulty, nextQuestionGenerated });
+  } catch (err) {
+    const status = (err as Error & { statusCode?: number }).statusCode || 502;
+    res.status(status).json({ error: (err as Error).message || 'Could not evaluate answer.' });
+  }
+});
+
+app.post('/api/proctored/candidate/sessions/:id/code-submit', requireAuth, requirePortal('candidate'), async (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const cand = getCandidateForUser(authed.user);
+  const session = getOwnedProctorSession(req.params.id, cand.id);
+  if (!session || !session.codeChallenge) {
+    res.status(404).json({ error: 'Coding challenge not found for this session.' });
+    return;
+  }
+  const schema = z.object({ submission: z.string().min(5).max(8000) });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Please write code before submitting.' });
+    return;
+  }
+  try {
+    const evalRes = await evaluateProctoredCodeWithGemini({
+      jobTitle: session.jobTitle,
+      language: session.codeChallenge.language,
+      prompt: session.codeChallenge.prompt,
+      submission: parsed.data.submission,
+    });
+    session.codeChallenge = {
+      ...session.codeChallenge,
+      submission: parsed.data.submission,
+      ...evalRes,
+      submittedAt: new Date().toISOString(),
+    };
+    session.updatedAt = new Date().toISOString();
+    realtimeHub.broadcastToPortal('hr', 'proctor:update', { session: summarizeSessionForBroadcast(session) });
+    res.json({ session, evaluation: session.codeChallenge });
+  } catch (err) {
+    const status = (err as Error & { statusCode?: number }).statusCode || 502;
+    res.status(status).json({ error: (err as Error).message || 'Could not evaluate code submission.' });
+  }
+});
+
+app.post('/api/proctored/candidate/sessions/:id/complete', requireAuth, requirePortal('candidate'), async (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const cand = getCandidateForUser(authed.user);
+  const session = getOwnedProctorSession(req.params.id, cand.id);
+  if (!session) {
+    res.status(404).json({ error: 'Proctored session not found.' });
+    return;
+  }
+  try {
+    const report = await generateProctoredSessionReport(session);
+    session.aiSummaryReport = report;
+    if (session.status !== 'terminated_integrity') {
+      session.status = report.integrityVerdict === 'flagged_high_risk' ? 'under_hr_review' : 'completed';
+    }
+    session.completedAt = session.completedAt || new Date().toISOString();
+    session.updatedAt = new Date().toISOString();
+
+    realtimeHub.broadcastToPortal('hr', 'proctor:update', { session: summarizeSessionForBroadcast(session) });
+    addAudit(
+      { id: authed.user.id, name: authed.user.name, portal: 'candidate' },
+      'proctored_session.completed',
+      'proctored_interview',
+      session.id,
+      `Completed ${session.sessionCode} — Readiness ${report.overallReadinessScore}/100, Trust ${session.trustScore}/100 (${report.integrityVerdict})`
+    );
+    res.json({ session, report });
+  } catch (err) {
+    const status = (err as Error & { statusCode?: number }).statusCode || 502;
+    res.status(status).json({ error: (err as Error).message || 'Could not generate integrity scorecard.' });
+  }
+});
+
+// Candidate voice readout helper (reuses existing Gemini TTS model)
+app.post('/api/proctored/candidate/sessions/:id/speak', requireAuth, requirePortal('candidate'), async (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const cand = getCandidateForUser(authed.user);
+  const session = getOwnedProctorSession(req.params.id, cand.id);
+  if (!session) {
+    res.status(404).json({ error: 'Session not found.' });
+    return;
+  }
+  const text = String(req.body?.text || '').trim();
+  if (!text) {
+    res.status(400).json({ error: 'Text is required.' });
+    return;
+  }
+  try {
+    const audio = await synthesizeInterviewerSpeech(text);
+    res.json(audio);
+  } catch (err) {
+    const status = (err as Error & { statusCode?: number }).statusCode || 502;
+    res.status(status).json({ error: (err as Error).message || 'Voice synthesis unavailable.' });
+  }
+});
+
+// Acknowledge live HR warning banner inside locked room
+app.post('/api/proctored/candidate/sessions/:id/warnings/:warnId/ack', requireAuth, requirePortal('candidate'), (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  const cand = getCandidateForUser(authed.user);
+  const session = getOwnedProctorSession(req.params.id, cand.id);
+  if (!session) {
+    res.status(404).json({ error: 'Session not found.' });
+    return;
+  }
+  const warn = session.liveWarnings.find((w) => w.id === req.params.warnId);
+  if (warn) warn.acknowledged = true;
+  session.updatedAt = new Date().toISOString();
+  res.json({ session });
+});
+
+// ---------------- HR & ADMIN PROCTOR MONITOR ROUTES ----------------
+
+app.get('/api/proctored/hr/sessions', requireAuth, (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  if (authed.user.portal !== 'hr' && authed.user.portal !== 'admin') {
+    res.status(403).json({ error: 'Restricted to HR and Admin accounts.' });
+    return;
+  }
+  const sessions = [...repo.proctoredSessions].sort((a, b) => (b.updatedAt > a.updatedAt ? 1 : -1));
+  const summary = {
+    total: sessions.length,
+    liveNow: sessions.filter((s) => s.status === 'live' || s.status === 'paused_violation').length,
+    flaggedOrReview: sessions.filter(
+      (s) =>
+        s.status === 'under_hr_review' ||
+        s.status === 'terminated_integrity' ||
+        s.idVerification?.hrOverrideStatus === 'flagged'
+    ).length,
+    avgTrustScore: sessions.length
+      ? Math.round(sessions.reduce((sum, s) => sum + s.trustScore, 0) / sessions.length)
+      : 100,
+    totalViolations: sessions.reduce((sum, s) => sum + s.violations.length, 0),
+  };
+  res.json({ sessions, summary });
+});
+
+app.get('/api/proctored/hr/sessions/:id', requireAuth, (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  if (authed.user.portal !== 'hr' && authed.user.portal !== 'admin') {
+    res.status(403).json({ error: 'Restricted to HR and Admin accounts.' });
+    return;
+  }
+  const session = repo.proctoredSessions.find((s) => s.id === req.params.id);
+  if (!session) {
+    res.status(404).json({ error: 'Session not found.' });
+    return;
+  }
+  res.json({ session });
+});
+
+app.post('/api/proctored/hr/sessions/:id/review-id', requireAuth, (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  if (authed.user.portal !== 'hr' && authed.user.portal !== 'admin') {
+    res.status(403).json({ error: 'Restricted to HR and Admin accounts.' });
+    return;
+  }
+  const session = repo.proctoredSessions.find((s) => s.id === req.params.id);
+  if (!session || !session.idVerification) {
+    res.status(404).json({ error: 'ID verification record not found.' });
+    return;
+  }
+  const schema = z.object({
+    status: z.enum(['verified', 'flagged', 'rejected']),
+    note: z.string().max(400).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid ID review decision.' });
+    return;
+  }
+  session.idVerification.hrOverrideStatus = parsed.data.status;
+  session.idVerification.hrOverrideByName = authed.user.name;
+  session.idVerification.hrOverrideNote = parsed.data.note || '';
+  session.updatedAt = new Date().toISOString();
+
+  addAudit(
+    { id: authed.user.id, name: authed.user.name, portal: authed.user.portal },
+    'proctored_session.id_reviewed',
+    'proctored_interview',
+    session.id,
+    `HR marked ID proof as ${parsed.data.status}${parsed.data.note ? `: ${parsed.data.note}` : ''}`
+  );
+  res.json({ session });
+});
+
+app.post('/api/proctored/hr/sessions/:id/hr-decision', requireAuth, (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  if (authed.user.portal !== 'hr' && authed.user.portal !== 'admin') {
+    res.status(403).json({ error: 'Restricted to HR and Admin accounts.' });
+    return;
+  }
+  const session = repo.proctoredSessions.find((s) => s.id === req.params.id);
+  if (!session) {
+    res.status(404).json({ error: 'Session not found.' });
+    return;
+  }
+  const schema = z.object({
+    decision: z.enum(['approved', 'flag_manual_review', 'retest_required']),
+    note: z.string().min(3).max(500),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Decision and brief HR rationale are required.' });
+    return;
+  }
+  session.hrReviewDecision = parsed.data.decision;
+  session.hrReviewNote = parsed.data.note;
+  session.hrReviewedByName = authed.user.name;
+  session.hrReviewedAt = new Date().toISOString();
+  if (parsed.data.decision === 'flag_manual_review') session.status = 'under_hr_review';
+  else if (parsed.data.decision === 'approved' && session.completedAt) session.status = 'completed';
+  session.updatedAt = new Date().toISOString();
+
+  addAudit(
+    { id: authed.user.id, name: authed.user.name, portal: authed.user.portal },
+    'proctored_session.hr_decision',
+    'proctored_interview',
+    session.id,
+    `HR recorded decision: ${parsed.data.decision} — ${parsed.data.note}`
+  );
+  res.json({ session });
+});
+
+app.post('/api/proctored/hr/sessions/:id/warn', requireAuth, (req, res) => {
+  const authed = req as typeof req & { user: PublicUser };
+  if (authed.user.portal !== 'hr' && authed.user.portal !== 'admin') {
+    res.status(403).json({ error: 'Restricted to HR and Admin accounts.' });
+    return;
+  }
+  const session = repo.proctoredSessions.find((s) => s.id === req.params.id);
+  if (!session) {
+    res.status(404).json({ error: 'Session not found.' });
+    return;
+  }
+  const schema = z.object({ message: z.string().min(3).max(300) });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Enter a warning message for the candidate.' });
+    return;
+  }
+  const warning = {
+    id: `warn_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+    sessionId: session.id,
+    senderUserId: authed.user.id,
+    senderName: authed.user.name,
+    message: parsed.data.message,
+    acknowledged: false,
+    createdAt: new Date().toISOString(),
+  };
+  session.liveWarnings.unshift(warning);
+  session.updatedAt = new Date().toISOString();
+
+  // Push live warning directly to the candidate's locked browser screen!
+  const candUser = repo.users.find((u) => u.email.toLowerCase() === session.candidateEmail.toLowerCase());
+  if (candUser) {
+    realtimeHub.sendToUser(candUser.id, 'proctor:warning', { sessionId: session.id, warning });
+  }
+  res.status(201).json({ session, warning });
+});
+
+// ---------------------------------------------------------------------------
+// GLOBAL ECOSYSTEM ROUTER (Eligibility, Immigration, Vendors, Workforce, 16-Agent Orchestrator)
+// ---------------------------------------------------------------------------
+app.use(
+  '/api/ecosystem',
+  createEcosystemRouter({
+    repo,
+    requireAuth,
+    requirePortal,
+    requirePermission,
+    addAudit,
+  })
+);
+
+app.use(
+  '/api/recordings',
+  createRecordingRouter({
+    repo,
+    requireAuth,
+    requirePortal,
+    requirePermission,
+    addAudit,
+  })
+);
 
 // ---------------------------------------------------------------------------
 // VITE DEV MIDDLEWARE / PRODUCTION STATIC SERVING

@@ -20,6 +20,10 @@ import {
   UserCheck,
   UserPlus,
   Users,
+  Video,
+  Globe2,
+  TrendingUp,
+  Workflow,
 } from 'lucide-react';
 import {
   AreaChart,
@@ -37,6 +41,12 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 import { ClientRequirementsModule } from '../components/ClientRequirementsModule';
 import { BenchManagementModule } from '../components/BenchManagementModule';
 import { CandidateAcquisitionModule } from '../components/CandidateAcquisitionModule';
+import { GlobalEligibilityModule } from '../components/GlobalEligibilityModule';
+import { VendorManagementModule } from '../components/VendorManagementModule';
+import { WorkforceIntelligenceModule } from '../components/WorkforceIntelligenceModule';
+import { AgentOrchestrationCenter } from '../components/AgentOrchestrationCenter';
+import { HrInterviewIntelligenceCenter } from '../components/HrInterviewIntelligenceCenter';
+import { MultiInterviewerScorecardModule } from '../components/MultiInterviewerScorecardModule';
 import { useAuth } from '../context/AuthContext';
 import { useRouter } from '../context/RouterContext';
 import { useToast } from '../components/ToastProvider';
@@ -54,20 +64,24 @@ import type {
 } from '../../shared/types.ts';
 
 const ADMIN_NAV: NavItem[] = [
-  { label: 'Command Center', path: '/admin', icon: LayoutDashboard },
-  { label: 'Organisation', path: '/admin/organisation', icon: Building2 },
-  { label: 'HR Accounts', path: '/admin/hr-accounts', icon: UserPlus },
-  { label: 'Users & Roles', path: '/admin/users-roles', icon: Users },
-  { label: 'Admin Provisioning', path: '/admin/admin-provisioning', icon: KeyRound },
-  { label: 'Policies', path: '/admin/policies', icon: Sliders },
-  { label: 'AI Agent Policy', path: '/admin/ai-agents', icon: Bot },
-  { label: 'ATS Integrations', path: '/admin/integrations', icon: Plug },
-  { label: 'Security & Audit', path: '/admin/security', icon: ShieldAlert },
-  { label: 'Platform Analytics', path: '/admin/analytics', icon: BarChart3 },
+  { label: 'Command Center', path: '/admin', icon: LayoutDashboard, section: 'Administration' },
+  { label: 'Organisation', path: '/admin/organisation', icon: Building2, section: 'Administration' },
+  { label: 'HR Accounts', path: '/admin/hr-accounts', icon: UserPlus, section: 'Administration' },
+  { label: 'Users & Roles', path: '/admin/users-roles', icon: Users, section: 'Administration' },
+  { label: 'Admin Provisioning', path: '/admin/admin-provisioning', icon: KeyRound, section: 'Administration' },
+  { label: 'Policies', path: '/admin/policies', icon: Sliders, section: 'Administration' },
+  { label: 'ATS Integrations', path: '/admin/integrations', icon: Plug, section: 'Administration' },
+  { label: 'Interview Intelligence', path: '/admin/interview-intelligence', icon: Video, section: 'AI & Intelligence' },
+  { label: 'Panel Scorecards', path: '/admin/scorecards', icon: UserCheck, section: 'AI & Intelligence' },
+  { label: 'AI Agent Policy', path: '/admin/ai-agents', icon: Bot, section: 'AI & Intelligence' },
+  { label: 'AI Orchestrator (16)', path: '/admin/orchestrator', icon: Workflow, section: 'AI & Intelligence' },
+  { label: 'Workforce Intelligence', path: '/admin/workforce', icon: TrendingUp, section: 'AI & Intelligence' },
+  { label: 'Platform Analytics', path: '/admin/analytics', icon: BarChart3, section: 'AI & Intelligence' },
   {
     label: 'Client Requirements',
     path: '/admin/clients',
     icon: Building2,
+    section: 'Staffing & Governance',
     children: [
       { label: 'Overview', path: '/admin/clients', icon: LayoutDashboard },
       { label: 'Client Accounts', path: '/admin/clients/accounts', icon: Building2 },
@@ -79,6 +93,7 @@ const ADMIN_NAV: NavItem[] = [
     label: 'Bench Management',
     path: '/admin/bench',
     icon: Users,
+    section: 'Staffing & Governance',
     children: [
       { label: 'Overview', path: '/admin/bench', icon: LayoutDashboard },
       { label: 'Bench Employees', path: '/admin/bench/employees', icon: Users },
@@ -90,6 +105,7 @@ const ADMIN_NAV: NavItem[] = [
     label: 'Acquisition Governance',
     path: '/admin/acquisition',
     icon: Send,
+    section: 'Staffing & Governance',
     children: [
       { label: 'Acquisition Analytics', path: '/admin/acquisition', icon: LayoutDashboard },
       { label: 'Source Performance', path: '/admin/acquisition/analytics', icon: BarChart3 },
@@ -98,6 +114,20 @@ const ADMIN_NAV: NavItem[] = [
       { label: 'Employee Conversions', path: '/admin/acquisition/conversions', icon: UserCheck },
     ],
   },
+  { label: 'Vendor Management', path: '/admin/vendors', icon: Briefcase, section: 'Staffing & Governance' },
+  {
+    label: 'Global Eligibility',
+    path: '/admin/eligibility',
+    icon: Globe2,
+    section: 'Security & Compliance',
+    children: [
+      { label: 'Visa & Work Auth', path: '/admin/eligibility', icon: ShieldCheck },
+      { label: 'DOB & Client Policies', path: '/admin/eligibility/policies', icon: Sliders },
+      { label: 'AI Doc Extractor', path: '/admin/eligibility/extractor', icon: Bot },
+      { label: 'Access Audit Logs', path: '/admin/eligibility/audit', icon: ShieldAlert },
+    ],
+  },
+  { label: 'Security & Audit', path: '/admin/security', icon: ShieldAlert, section: 'Security & Compliance' },
 ];
 
 export const AdminPortal: React.FC = () => {
@@ -873,6 +903,16 @@ export const AdminPortal: React.FC = () => {
           {path === '/admin/acquisition/referrals' && <CandidateAcquisitionModule portal="admin" section="referrals" />}
           {path === '/admin/acquisition/submissions' && <CandidateAcquisitionModule portal="admin" section="submissions" />}
           {path === '/admin/acquisition/conversions' && <CandidateAcquisitionModule portal="admin" section="conversions" />}
+
+          {path === '/admin/eligibility' && <GlobalEligibilityModule initialTab="visa" />}
+          {path === '/admin/eligibility/policies' && <GlobalEligibilityModule initialTab="policies" />}
+          {path === '/admin/eligibility/extractor' && <GlobalEligibilityModule initialTab="extractor" />}
+          {path === '/admin/eligibility/audit' && <GlobalEligibilityModule initialTab="audit" />}
+          {path === '/admin/interview-intelligence' && <HrInterviewIntelligenceCenter />}
+          {path === '/admin/scorecards' && <MultiInterviewerScorecardModule />}
+          {path === '/admin/vendors' && <VendorManagementModule />}
+          {path === '/admin/workforce' && <WorkforceIntelligenceModule />}
+          {path === '/admin/orchestrator' && <AgentOrchestrationCenter />}
         </>
       )}
 

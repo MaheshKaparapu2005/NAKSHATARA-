@@ -6,6 +6,7 @@ import {
   ClipboardCheck,
   Clock,
   Copy,
+  Download,
   MapPin,
   Phone,
   RefreshCw,
@@ -15,7 +16,9 @@ import {
   XCircle,
 } from 'lucide-react';
 import { StatusLabel } from './StateViews';
+import { PanelScorecardDrawer } from './PanelScorecardDrawer';
 import { useToast } from './ToastProvider';
+import { downloadInterviewIcs } from '../utils/ics';
 import type { Application, Interview } from '../../shared/types.ts';
 
 interface InterviewSchedulerProps {
@@ -110,6 +113,7 @@ export const InterviewScheduler: React.FC<InterviewSchedulerProps> = ({
 
   // Structured Scorecard modal state
   const [scorecardTarget, setScorecardTarget] = useState<Interview | null>(null);
+  const [panelTarget, setPanelTarget] = useState<Interview | null>(null);
   const [ratings, setRatings] = useState({
     technical: 4,
     problemSolving: 4,
@@ -516,17 +520,48 @@ export const InterviewScheduler: React.FC<InterviewSchedulerProps> = ({
                         <button
                           type="button"
                           onClick={() => {
-                            setScorecardTarget(iv);
-                            setStrengths('');
-                            setConcerns('');
-                            setRecommendation('hire');
-                            setAdvanceStage('none');
-                            setRatings({ technical: 4, problemSolving: 4, architecture: 4, communication: 4, roleAlignment: 4 });
+                            downloadInterviewIcs({
+                              id: iv.id,
+                              jobTitle: iv.jobTitle,
+                              round: iv.round,
+                              scheduledDate: iv.scheduledDate,
+                              scheduledTime: iv.scheduledTime,
+                              durationMinutes: iv.durationMinutes,
+                              mode: iv.mode,
+                              meetingLink: iv.meetingLink,
+                              attendeeSummary: `${iv.candidateName}, ${iv.interviewers.join(', ')}`,
+                            });
+                            notify('Calendar invite downloaded (.ics)', 'success');
                           }}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#072D3C] hover:bg-[#0D4A5E] text-white text-[11px] font-semibold"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#DCE7EE] bg-white text-[11px] font-medium text-[#0D6472] hover:border-[#0D6472]"
                         >
-                          <ClipboardCheck className="w-3 h-3 text-[#F5C018]" /> {typeof iv.rating === 'number' ? 'Update Scorecard' : 'Scorecard'}
+                          <Download className="w-3 h-3" /> .ICS
                         </button>
+                      )}
+                      {iv.status !== 'cancelled' && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setPanelTarget(iv)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#CFE3EA] bg-[#E7F3F8] hover:bg-[#D4EAF3] text-[#063B47] text-[11px] font-semibold"
+                          >
+                            <Users className="w-3 h-3 text-[#0D6472]" /> Panel Votes{iv.panelScorecards?.length ? ` (${iv.panelScorecards.length})` : ''}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setScorecardTarget(iv);
+                              setStrengths('');
+                              setConcerns('');
+                              setRecommendation('hire');
+                              setAdvanceStage('none');
+                              setRatings({ technical: 4, problemSolving: 4, architecture: 4, communication: 4, roleAlignment: 4 });
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#072D3C] hover:bg-[#0D4A5E] text-white text-[11px] font-semibold"
+                          >
+                            <ClipboardCheck className="w-3 h-3 text-[#F5C018]" /> {typeof iv.rating === 'number' ? 'Update Scorecard' : 'Scorecard'}
+                          </button>
+                        </>
                       )}
                       {iv.status !== 'completed' && iv.status !== 'cancelled' && (
                         <>
@@ -765,6 +800,16 @@ export const InterviewScheduler: React.FC<InterviewSchedulerProps> = ({
           </div>
         </div>
       )}
+      <PanelScorecardDrawer
+        interview={panelTarget}
+        onClose={() => setPanelTarget(null)}
+        onUpdated={() => {
+          // trigger parent refresh softly if callback exists
+          if (panelTarget) {
+            void onUpdateInterview(panelTarget.id, {});
+          }
+        }}
+      />
     </div>
   );
 };

@@ -5,8 +5,12 @@ import type {
   EmotionSnapshot,
   Job,
   MatchingResult,
+  EligibilityExtractionResult,
   MockInterviewFeedbackReport,
   MockInterviewSession,
+  QuestionEvaluationItem,
+  RecordingQuestionPrompt,
+  RequirementAiExtraction,
 } from '../shared/types.ts';
 
 function getGeminiClient(): GoogleGenAI {
@@ -225,6 +229,7 @@ const VALID_CANDIDATE_PATHS = new Set([
   '/candidate/jobs',
   '/candidate/applications',
   '/candidate/interviews',
+  '/candidate/proctored-interview',
   '/candidate/mock-interview',
   '/candidate/roadmap',
   '/candidate/assessments',
@@ -1241,6 +1246,1049 @@ export async function evaluateVideoPracticeAnswer(input: {
     suggestedStrongerAnswer: parsed.suggestedStrongerAnswer,
   };
 }
+
+// ---------------------------------------------------------------------------
+// REAL-TIME ID VERIFICATION, PROCTOR FRAME AUDIT & ADAPTIVE AI INTERVIEW
+// ---------------------------------------------------------------------------
+
+import type {
+  AdaptiveDifficultyLevel,
+  IdProofType,
+  ProctoredAiSummaryReport,
+  ProctoredInterviewSession,
+  ProctorFrameAuditResult,
+} from '../shared/types.ts';
+import { deriveIntegrityVerdict, maskIdNumber } from './proctoring.ts';
+
+export async function verifyIdProofAndFaceWithGemini(input: {
+  candidateName: string;
+  idType: IdProofType;
+  declaredIdNumber: string;
+  idImageBase64: string;
+  idMimeType: string;
+  selfieBase64: string;
+  selfieMimeType: string;
+}): Promise<{
+  isValidIdDocument: boolean;
+  detectedIdType: string;
+  extractedName: string;
+  maskedIdNumber: string;
+  hasPortraitPhoto: boolean;
+  nameMatchesCandidate: boolean;
+  faceMatchConfidence: number;
+  faceMatchVerdict: 'strong_match' | 'review_needed' | 'mismatch';
+  glareOrBlurScore: number;
+  tamperSignals: string[];
+  aiRecommendation: 'approved_for_entry' | 'hr_manual_review' | 'retake_required';
+  aiRationale: string;
+}> {
+  const ai = getGeminiClient();
+  const interaction = await ai.interactions.create({
+    model: 'gemini-helium',
+    store: false,
+    system_instruction: [
+      'You are an enterprise identity verification specialist reviewing TWO images:',
+      'Image 1: A candidate-provided government, employee, or college ID proof card.',
+      'Image 2: A live webcam selfie captured moments ago.',
+      'Carefully assess document authenticity cues, photo presence, legibility/glare, name match against the declared candidate name, and visual facial similarity between Image 1 portrait and Image 2 selfie.',
+      'PRIVACY: Never return the full unmasked ID number; return only the last 4 digits prefixed with XXXX-XXXX-.',
+      'Be conservative and fair: if lighting is poor or uncertain, recommend hr_manual_review rather than rejecting the candidate outright. Never infer protected demographic traits.',
+      'Return strict JSON matching the schema.',
+    ].join('\n'),
+    input: [
+      { type: 'image', mime_type: input.idMimeType, data: input.idImageBase64 },
+      { type: 'image', mime_type: input.selfieMimeType, data: input.selfieBase64 },
+      {
+        type: 'text',
+        text: [
+          `Declared Candidate Name: ${input.candidateName}`,
+          `Declared ID Type: ${input.idType.replace(/_/g, ' ')}`,
+          `Declared Masked Tail: ${maskIdNumber(input.declaredIdNumber)}`,
+          'Compare Image 1 (ID Card) with Image 2 (Live Selfie) and output structured verification results.',
+        ].join('\n'),
+      },
+    ],
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          isValidIdDocument: { type: 'boolean' },
+          detectedIdType: { type: 'string' },
+          extractedName: { type: 'string' },
+          maskedIdNumber: { type: 'string' },
+          hasPortraitPhoto: { type: 'boolean' },
+          nameMatchesCandidate: { type: 'boolean' },
+          faceMatchConfidence: { type: 'number' },
+          faceMatchVerdict: { type: 'string', enum: ['strong_match', 'review_needed', 'mismatch'] },
+          glareOrBlurScore: { type: 'number' },
+          tamperSignals: { type: 'array', items: { type: 'string' } },
+          aiRecommendation: {
+            type: 'string',
+            enum: ['approved_for_entry', 'hr_manual_review', 'retake_required'],
+          },
+          aiRationale: { type: 'string' },
+        },
+        required: [
+          'isValidIdDocument',
+          'detectedIdType',
+          'extractedName',
+          'maskedIdNumber',
+          'hasPortraitPhoto',
+          'nameMatchesCandidate',
+          'faceMatchConfidence',
+          'faceMatchVerdict',
+          'glareOrBlurScore',
+          'tamperSignals',
+          'aiRecommendation',
+          'aiRationale',
+        ],
+      },
+    },
+  });
+
+  const raw = interaction.output_text?.trim();
+  if (!raw) throw new Error('Empty response received from Gemini Vision ID verification.');
+  const parsed = JSON.parse(raw) as {
+    isValidIdDocument: boolean;
+    detectedIdType: string;
+    extractedName: string;
+    maskedIdNumber: string;
+    hasPortraitPhoto: boolean;
+    nameMatchesCandidate: boolean;
+    faceMatchConfidence: number;
+    faceMatchVerdict: 'strong_match' | 'review_needed' | 'mismatch';
+    glareOrBlurScore: number;
+    tamperSignals: string[];
+    aiRecommendation: 'approved_for_entry' | 'hr_manual_review' | 'retake_required';
+    aiRationale: string;
+  };
+
+  const clamp = (n: number) => Math.max(0, Math.min(100, Math.round(Number(n) || 0)));
+  return {
+    ...parsed,
+    maskedIdNumber: maskIdNumber(parsed.maskedIdNumber || input.declaredIdNumber),
+    faceMatchConfidence: clamp(parsed.faceMatchConfidence),
+    glareOrBlurScore: clamp(parsed.glareOrBlurScore),
+    tamperSignals: (parsed.tamperSignals || []).slice(0, 5),
+  };
+}
+
+export async function analyzeProctorFrameWithGemini(input: {
+  frameBase64: string;
+  mimeType: string;
+  jobTitle: string;
+}): Promise<ProctorFrameAuditResult> {
+  const ai = getGeminiClient();
+  const interaction = await ai.interactions.create({
+    model: 'gemini-helium',
+    store: false,
+    system_instruction: [
+      'You are an objective online interview proctoring vision inspector.',
+      'Inspect this webcam frame strictly for exam-integrity signals:',
+      '1. Count clearly visible human faces (faceCount).',
+      '2. Detect unauthorised objects visible near the candidate: mobile phone, second laptop/tablet screen, printed notes, open books, earbuds held up suspiciously.',
+      '3. Assess spoofRisk (holding up a photo/screen instead of a live person).',
+      '4. Classify attentionStatus: focused, looking_away, absent, or obstructed.',
+      'Do NOT comment on appearance, age, gender, race, clothing, or home background decor. Return strict JSON.',
+    ].join('\n'),
+    input: [
+      { type: 'image', mime_type: input.mimeType, data: input.frameBase64 },
+      { type: 'text', text: `Audit this live interview frame for role: ${input.jobTitle}.` },
+    ],
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          faceCount: { type: 'integer' },
+          suspiciousObjects: { type: 'array', items: { type: 'string' } },
+          spoofRisk: { type: 'string', enum: ['low', 'medium', 'high'] },
+          attentionStatus: {
+            type: 'string',
+            enum: ['focused', 'looking_away', 'absent', 'obstructed'],
+          },
+          flagged: { type: 'boolean' },
+          summary: { type: 'string' },
+        },
+        required: [
+          'faceCount',
+          'suspiciousObjects',
+          'spoofRisk',
+          'attentionStatus',
+          'flagged',
+          'summary',
+        ],
+      },
+    },
+  });
+
+  const raw = interaction.output_text?.trim();
+  if (!raw) throw new Error('Empty response received from proctor frame audit.');
+  const parsed = JSON.parse(raw) as Omit<ProctorFrameAuditResult, 'auditedAt'>;
+  return {
+    faceCount: Math.max(0, Math.min(10, Math.round(Number(parsed.faceCount) || 0))),
+    suspiciousObjects: (parsed.suspiciousObjects || []).slice(0, 6),
+    spoofRisk: parsed.spoofRisk || 'low',
+    attentionStatus: parsed.attentionStatus || 'focused',
+    flagged: Boolean(
+      parsed.flagged ||
+        parsed.faceCount !== 1 ||
+        (parsed.suspiciousObjects || []).length > 0 ||
+        parsed.spoofRisk === 'high'
+    ),
+    summary: parsed.summary || 'Frame inspected.',
+    auditedAt: new Date().toISOString(),
+  };
+}
+
+export async function generateAdaptiveProctoredQuestion(input: {
+  jobTitle: string;
+  jobSkills: string[];
+  difficulty: AdaptiveDifficultyLevel;
+  questionNumber: number;
+  totalQuestions: number;
+  previousTranscript: { question: string; answer?: string; score?: number }[];
+}): Promise<{ question: string; focusArea: string }> {
+  const ai = getGeminiClient();
+  const historyBlock = input.previousTranscript
+    .slice(-5)
+    .map(
+      (t, idx) =>
+        `Q${idx + 1}: ${t.question}\nA${idx + 1}: ${t.answer || '(skipped)'}${
+          typeof t.score === 'number' ? ` [Score: ${t.score}/100]` : ''
+        }`
+    )
+    .join('\n\n');
+
+  const interaction = await ai.interactions.create({
+    model: 'gemini-helium',
+    store: false,
+    system_instruction:
+      'You are an expert, fair, adaptive technical interviewer inside NAKSHATARA AI. Ask ONE concise, crisp, non-repetitive interview question (max 2 sentences) calibrated strictly to the requested difficulty level. Never reference protected personal traits.',
+    input: [
+      `Role: ${input.jobTitle}`,
+      `Target Skills: ${input.jobSkills.join(', ') || 'Software Engineering, Problem Solving, Architecture'}`,
+      `Adaptive Difficulty Level: ${input.difficulty.toUpperCase()}`,
+      `Question ${input.questionNumber} of ${input.totalQuestions}`,
+      historyBlock ? `\nInterview History:\n${historyBlock}` : '\nThis is the opening question.',
+      'Return strict JSON with question and short focusArea (2-4 words).',
+    ].join('\n'),
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          question: { type: 'string' },
+          focusArea: { type: 'string' },
+        },
+        required: ['question', 'focusArea'],
+      },
+    },
+  });
+
+  const raw = interaction.output_text?.trim();
+  if (!raw) throw new Error('Empty adaptive interview question returned.');
+  return JSON.parse(raw) as { question: string; focusArea: string };
+}
+
+export async function scoreProctoredAnswer(input: {
+  jobTitle: string;
+  difficulty: AdaptiveDifficultyLevel;
+  question: string;
+  answer: string;
+}): Promise<{
+  aiScore: number;
+  technicalDepthScore: number;
+  communicationScore: number;
+  evidenceNote: string;
+}> {
+  const ai = getGeminiClient();
+  const interaction = await ai.interactions.create({
+    model: 'gemini-helium',
+    store: false,
+    system_instruction:
+      'You are an unbiased interview evaluator. Score the candidate answer objectively from 0-100 on technical depth, clarity/communication, and overall evidence against the question difficulty. Return strict JSON.',
+    input: [
+      `Role: ${input.jobTitle} | Difficulty: ${input.difficulty}`,
+      `Question: ${input.question}`,
+      `Answer: "${input.answer.slice(0, 4000)}"`,
+      'Provide one concise 1-sentence evidenceNote.',
+    ].join('\n'),
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          aiScore: { type: 'number' },
+          technicalDepthScore: { type: 'number' },
+          communicationScore: { type: 'number' },
+          evidenceNote: { type: 'string' },
+        },
+        required: ['aiScore', 'technicalDepthScore', 'communicationScore', 'evidenceNote'],
+      },
+    },
+  });
+  const raw = interaction.output_text?.trim();
+  if (!raw) throw new Error('Empty answer evaluation returned.');
+  const parsed = JSON.parse(raw) as {
+    aiScore: number;
+    technicalDepthScore: number;
+    communicationScore: number;
+    evidenceNote: string;
+  };
+  const clamp = (n: number) => Math.max(0, Math.min(100, Math.round(Number(n) || 0)));
+  return {
+    aiScore: clamp(parsed.aiScore),
+    technicalDepthScore: clamp(parsed.technicalDepthScore),
+    communicationScore: clamp(parsed.communicationScore),
+    evidenceNote: parsed.evidenceNote,
+  };
+}
+
+export async function generateCodingChallengeForRole(input: {
+  jobTitle: string;
+  difficulty: AdaptiveDifficultyLevel;
+}): Promise<{
+  prompt: string;
+  starterCode: string;
+  language: 'typescript' | 'python' | 'javascript' | 'sql' | 'pseudocode';
+}> {
+  const ai = getGeminiClient();
+  const isPython = /python|data|ml|ai/i.test(input.jobTitle);
+  const isSql = /sql|analyst|database/i.test(input.jobTitle);
+  const language: 'typescript' | 'python' | 'sql' = isPython ? 'python' : isSql ? 'sql' : 'typescript';
+
+  const interaction = await ai.interactions.create({
+    model: 'gemini-helium',
+    store: false,
+    system_instruction:
+      'Create ONE concise, practical 10-minute live coding challenge tailored to the role and difficulty. Keep the prompt under 3 sentences and provide minimal starterCode. Return strict JSON.',
+    input: `Role: ${input.jobTitle} | Difficulty: ${input.difficulty} | Preferred Language: ${language}`,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          prompt: { type: 'string' },
+          starterCode: { type: 'string' },
+        },
+        required: ['prompt', 'starterCode'],
+      },
+    },
+  });
+  const raw = interaction.output_text?.trim();
+  if (!raw) throw new Error('Empty coding challenge returned.');
+  const parsed = JSON.parse(raw) as { prompt: string; starterCode: string };
+  return { prompt: parsed.prompt, starterCode: parsed.starterCode, language };
+}
+
+export async function evaluateProctoredCodeWithGemini(input: {
+  jobTitle: string;
+  language: string;
+  prompt: string;
+  submission: string;
+}): Promise<{
+  aiScore: number;
+  correctnessSummary: string;
+  complexityNote: string;
+  edgeCasesMissed: string[];
+}> {
+  const ai = getGeminiClient();
+  const interaction = await ai.interactions.create({
+    model: 'gemini-helium',
+    store: false,
+    system_instruction:
+      'Review a live interview coding solution objectively for correctness, readability, algorithmic complexity, and edge cases. Return strict JSON.',
+    input: [
+      `Role: ${input.jobTitle} | Language: ${input.language}`,
+      `Challenge: ${input.prompt}`,
+      `Submission:\n${input.submission.slice(0, 5000)}`,
+    ].join('\n'),
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          aiScore: { type: 'number' },
+          correctnessSummary: { type: 'string' },
+          complexityNote: { type: 'string' },
+          edgeCasesMissed: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['aiScore', 'correctnessSummary', 'complexityNote', 'edgeCasesMissed'],
+      },
+    },
+  });
+  const raw = interaction.output_text?.trim();
+  if (!raw) throw new Error('Empty code evaluation returned.');
+  const parsed = JSON.parse(raw) as {
+    aiScore: number;
+    correctnessSummary: string;
+    complexityNote: string;
+    edgeCasesMissed: string[];
+  };
+  return {
+    aiScore: Math.max(0, Math.min(100, Math.round(Number(parsed.aiScore) || 0))),
+    correctnessSummary: parsed.correctnessSummary,
+    complexityNote: parsed.complexityNote,
+    edgeCasesMissed: (parsed.edgeCasesMissed || []).slice(0, 4),
+  };
+}
+
+export async function generateProctoredSessionReport(
+  session: ProctoredInterviewSession
+): Promise<ProctoredAiSummaryReport> {
+  const ai = getGeminiClient();
+  const criticalCount = session.violations.filter((v) => v.severity === 'critical').length;
+  const integrityVerdict = deriveIntegrityVerdict(session.trustScore, criticalCount);
+  const qaBlock = session.turns
+    .map(
+      (t) =>
+        `Q${t.turnNumber} [${t.difficulty} | ${t.focusArea}]: ${t.question}\nA: ${
+          t.candidateAnswer || '(unanswered)'
+        }\nScore: ${t.aiScore ?? 'N/A'}/100 — ${t.evidenceNote || ''}`
+    )
+    .join('\n\n');
+  const violationsBlock =
+    session.violations.length > 0
+      ? session.violations
+          .slice(0, 15)
+          .map((v) => `- [${v.severity.toUpperCase()}] ${v.type}: ${v.description}`)
+          .join('\n')
+      : 'None logged.';
+
+  const interaction = await ai.interactions.create({
+    model: 'gemini-helium',
+    store: false,
+    system_instruction:
+      'You are an enterprise talent calibration & exam-integrity analyst. Produce an objective, evidence-based summary combining technical competency and proctoring integrity. Explicitly frame findings as advisory for human HR review (never issuing final hire/reject decisions). Return strict JSON.',
+    input: [
+      `Role: ${session.jobTitle} | Final Adaptive Difficulty: ${session.adaptiveDifficulty}`,
+      `Trust Score: ${session.trustScore}/100 | Strikes: ${session.strikeCount}/${session.maxStrikes} | Computed Integrity Verdict: ${integrityVerdict}`,
+      `ID Verification: ${session.idVerification ? `${session.idVerification.aiRecommendation} (${session.idVerification.faceMatchConfidence}% face match, mode: ${session.idVerification.verificationMode})` : 'Not completed'}`,
+      `Liveness Check: ${session.livenessCheck?.passed ? `Passed (${session.livenessCheck.livenessScore}/100)` : 'Incomplete'}`,
+      `\nQ&A Transcript:\n${qaBlock.slice(0, 10000)}`,
+      session.codeChallenge?.submission
+        ? `\nLive Coding Challenge Score: ${session.codeChallenge.aiScore ?? 'N/A'}/100 — ${session.codeChallenge.correctnessSummary || ''}`
+        : '',
+      `\nMalpractice / Integrity Events:\n${violationsBlock}`,
+    ]
+      .filter(Boolean)
+      .join('\n'),
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          overallReadinessScore: { type: 'number' },
+          hireSignal: {
+            type: 'string',
+            enum: ['strong_hire_signal', 'hire_signal', 'developing', 'needs_practice'],
+          },
+          executiveSummary: { type: 'string' },
+          integrityNarrative: { type: 'string' },
+          competencies: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                label: { type: 'string' },
+                score: { type: 'number' },
+                observation: { type: 'string' },
+              },
+              required: ['label', 'score', 'observation'],
+            },
+          },
+          strengths: { type: 'array', items: { type: 'string' } },
+          concerns: { type: 'array', items: { type: 'string' } },
+          recommendedFollowUpQuestions: { type: 'array', items: { type: 'string' } },
+        },
+        required: [
+          'overallReadinessScore',
+          'hireSignal',
+          'executiveSummary',
+          'integrityNarrative',
+          'competencies',
+          'strengths',
+          'concerns',
+          'recommendedFollowUpQuestions',
+        ],
+      },
+    },
+  });
+
+  const raw = interaction.output_text?.trim();
+  if (!raw) throw new Error('Empty proctored interview summary returned.');
+  const parsed = JSON.parse(raw) as Omit<ProctoredAiSummaryReport, 'integrityVerdict' | 'generatedAt'>;
+  const clamp = (n: number) => Math.max(0, Math.min(100, Math.round(Number(n) || 0)));
+  return {
+    overallReadinessScore: clamp(parsed.overallReadinessScore),
+    integrityVerdict,
+    hireSignal: parsed.hireSignal,
+    executiveSummary: parsed.executiveSummary,
+    integrityNarrative: parsed.integrityNarrative,
+    competencies: (parsed.competencies || []).slice(0, 5).map((c) => ({ ...c, score: clamp(c.score) })),
+    strengths: (parsed.strengths || []).slice(0, 4),
+    concerns: (parsed.concerns || []).slice(0, 4),
+    recommendedFollowUpQuestions: (parsed.recommendedFollowUpQuestions || []).slice(0, 3),
+    generatedAt: new Date().toISOString(),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// GLOBAL ECOSYSTEM GEMINI AI INTELLIGENCE AGENTS (store: false, strict JSON)
+// ---------------------------------------------------------------------------
+
+export async function analyzeClientRequirementWithGemini(input: {
+  rawJd: string;
+  clientCountry: string;
+  clientName?: string;
+}): Promise<RequirementAiExtraction> {
+  const ai = getGeminiClient();
+  const prompt = [
+    `Analyze this foreign client job description and return structured recruitment intelligence.`,
+    `Client: ${input.clientName || 'International Client'}`,
+    `Employment Country: ${input.clientCountry}`,
+    `Raw Job Description:\n${input.rawJd.slice(0, 9000)}`,
+    `Flag any missing information, ambiguous sponsorship terms, or potentially unlawful age/nationality restrictions under policyReviewFlags.`,
+    `Never invent skills or compensation not implied in the text; explicitly list omissions in missingInformation.`,
+  ].join('\n\n');
+
+  const interaction = await ai.interactions.create({
+    model: 'gemini-helium',
+    system_instruction:
+      'You are the NAKSHATARA AI Requirement Intelligence Agent. Return strictly valid JSON matching the schema.',
+    input: prompt,
+    store: false,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          title: { type: 'string' },
+          mandatorySkills: { type: 'array', items: { type: 'string' } },
+          optionalSkills: { type: 'array', items: { type: 'string' } },
+          minExperienceYears: { type: 'number' },
+          educationLevel: { type: 'string' },
+          location: { type: 'string' },
+          workMode: { type: 'string', enum: ['Remote', 'Hybrid', 'Onsite'] },
+          employmentType: { type: 'string' },
+          salaryRangeAndCurrency: { type: 'string' },
+          sponsorshipSummary: { type: 'string' },
+          structuredDescription: { type: 'string' },
+          missingInformation: { type: 'array', items: { type: 'string' } },
+          screeningCriteria: { type: 'array', items: { type: 'string' } },
+          sourcingStrategies: { type: 'array', items: { type: 'string' } },
+          policyReviewFlags: { type: 'array', items: { type: 'string' } },
+        },
+        required: [
+          'title',
+          'mandatorySkills',
+          'optionalSkills',
+          'minExperienceYears',
+          'educationLevel',
+          'location',
+          'workMode',
+          'employmentType',
+          'salaryRangeAndCurrency',
+          'sponsorshipSummary',
+          'structuredDescription',
+          'missingInformation',
+          'screeningCriteria',
+          'sourcingStrategies',
+          'policyReviewFlags',
+        ],
+      },
+    },
+  });
+
+  const raw = interaction.output_text?.trim();
+  if (!raw) throw new Error('Empty requirement intelligence response returned.');
+  return JSON.parse(raw) as RequirementAiExtraction;
+}
+
+export async function extractImmigrationDocumentWithGemini(input: {
+  documentText: string;
+  docType: string;
+  declaredCountry: string;
+}): Promise<EligibilityExtractionResult> {
+  const ai = getGeminiClient();
+  const prompt = [
+    `Extract non-sensitive structured work authorization metadata from the following document text.`,
+    `Document Type: ${input.docType}`,
+    `Declared Country of Employment: ${input.declaredCountry}`,
+    `Document Text:\n${input.documentText.slice(0, 6000)}`,
+    `IMPORTANT: Mask any receipt/document number so only the last 4 characters are visible (e.g., XXXX-1234).`,
+    `Do NOT provide legal determinations or equate visa possession with unrestricted work authorization. Flag any missing/inconsistent dates.`,
+  ].join('\n\n');
+
+  const interaction = await ai.interactions.create({
+    model: 'gemini-helium',
+    system_instruction:
+      'You are an advisory immigration document extraction assistant. Always mask document numbers and advise human compliance/legal review.',
+    input: prompt,
+    store: false,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          detectedVisaCategory: { type: 'string' },
+          detectedCountry: { type: 'string' },
+          detectedExpiryDate: { type: 'string' },
+          detectedEmployerBound: { type: 'boolean' },
+          detectedReferenceMasked: { type: 'string' },
+          inconsistencies: { type: 'array', items: { type: 'string' } },
+          recommendedReviewAction: { type: 'string' },
+          confidenceNote: { type: 'string' },
+          disclaimer: { type: 'string' },
+        },
+        required: [
+          'detectedVisaCategory',
+          'detectedCountry',
+          'detectedEmployerBound',
+          'detectedReferenceMasked',
+          'inconsistencies',
+          'recommendedReviewAction',
+          'confidenceNote',
+          'disclaimer',
+        ],
+      },
+    },
+  });
+
+  const raw = interaction.output_text?.trim();
+  if (!raw) throw new Error('Empty document extraction response returned.');
+  return JSON.parse(raw) as EligibilityExtractionResult;
+}
+
+export async function generateVendorIntelligenceWithGemini(summaryPayload: string): Promise<{
+  executiveSummary: string;
+  topPerformer: string;
+  riskFlags: string[];
+  recommendations: string[];
+}> {
+  const ai = getGeminiClient();
+  const interaction = await ai.interactions.create({
+    model: 'gemini-helium',
+    system_instruction:
+      'You are the NAKSHATARA AI Vendor Intelligence Agent. Produce concise, evidence-based staffing vendor insights based strictly on the supplied metrics.',
+    input: `Analyze these vendor staffing metrics and return JSON:\n${summaryPayload}`,
+    store: false,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          executiveSummary: { type: 'string' },
+          topPerformer: { type: 'string' },
+          riskFlags: { type: 'array', items: { type: 'string' } },
+          recommendations: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['executiveSummary', 'topPerformer', 'riskFlags', 'recommendations'],
+      },
+    },
+  });
+  const raw = interaction.output_text?.trim();
+  if (!raw) throw new Error('Empty vendor intelligence response returned.');
+  return JSON.parse(raw);
+}
+
+export async function forecastWorkforceDemandWithGemini(snapshotPayload: string): Promise<{
+  headline: string;
+  shortageSkills: { skill: string; urgency: string; rationale: string }[];
+  trainingRecommendations: string[];
+  hiringStrategy: string[];
+}> {
+  const ai = getGeminiClient();
+  const interaction = await ai.interactions.create({
+    model: 'gemini-helium',
+    system_instruction:
+      'You are the NAKSHATARA AI Future Workforce Demand Predictor. Analyze open client requirements vs internal bench capacity strictly from the provided snapshot.',
+    input: `Forecast talent demand and upskilling priorities:\n${snapshotPayload}`,
+    store: false,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          headline: { type: 'string' },
+          shortageSkills: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                skill: { type: 'string' },
+                urgency: { type: 'string' },
+                rationale: { type: 'string' },
+              },
+              required: ['skill', 'urgency', 'rationale'],
+            },
+          },
+          trainingRecommendations: { type: 'array', items: { type: 'string' } },
+          hiringStrategy: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['headline', 'shortageSkills', 'trainingRecommendations', 'hiringStrategy'],
+      },
+    },
+  });
+  const raw = interaction.output_text?.trim();
+  if (!raw) throw new Error('Empty workforce forecast response returned.');
+  return JSON.parse(raw);
+}
+
+// ---------------------------------------------------------------------------
+// AI INTERVIEW RECORDING: AUDIO TRANSCRIPTION (gemini-3.5-transcribe) &
+// SEMANTIC QUESTION-WISE EVALUATION (store: false, content-only)
+// ---------------------------------------------------------------------------
+
+export async function transcribeInterviewAudioWithGemini(input: {
+  audioBase64: string;
+  mimeType: string;
+  language?: string;
+}): Promise<{ transcript: string; uncertain: boolean }> {
+  const audioAi = getAudioGeminiClient();
+  const interaction = await audioAi.interactions.create({
+    model: 'gemini-3.5-transcribe',
+    input: [
+      {
+        type: 'audio',
+        data: input.audioBase64,
+        mime_type: input.mimeType,
+      },
+      {
+        type: 'text',
+        text: `Transcribe this candidate interview audio verbatim in ${input.language || 'English'}. If speech is silent or unclear, mark it as [UNCLEAR] instead of inventing words.`,
+      },
+    ],
+    store: false,
+  });
+  const text = (interaction.output_text || '').trim();
+  if (!text) {
+    return { transcript: '[UNCLEAR — No audible speech detected in recording]', uncertain: true };
+  }
+  return {
+    transcript: text,
+    uncertain: /\[UNCLEAR\]/i.test(text),
+  };
+}
+
+export async function evaluateRecordedInterviewWithGemini(input: {
+  jobTitle: string;
+  interviewType: string;
+  questions: RecordingQuestionPrompt[];
+  fullTranscript: string;
+}): Promise<{
+  questionEvaluations: QuestionEvaluationItem[];
+  executiveSummary: string;
+  strengths: string[];
+  weaknesses: string[];
+}> {
+  const ai = getGeminiClient();
+  const qBlock = input.questions
+    .map(
+      (q) =>
+        `Q${q.questionNumber} [${q.category} | ${q.difficulty} | ${q.startSec}s–${q.endSec ?? q.startSec}s]: ${q.question}\nExpected criteria: ${q.expectedCriteria.join('; ')}\nCandidate typed notes (if any): ${q.candidateTypedNotes || '(none)'}`
+    )
+    .join('\n\n');
+
+  const prompt = [
+    `Evaluate this candidate's actual interview transcript strictly against each question and its criteria.`,
+    `Role: ${input.jobTitle} (${input.interviewType})`,
+    `Questions:\n${qBlock}`,
+    `Full Interview Transcript:\n${input.fullTranscript.slice(0, 14000)}`,
+    `RULES: Evaluate semantic technical correctness and reasoning — NOT keyword matching. NEVER invent missing answers: if a question was unanswered or unclear, state that explicitly and score accordingly. NEVER use facial expressions, emotion, accent, or personality inference. Scores must be 0–100 integers.`,
+  ].join('\n\n');
+
+  const interaction = await ai.interactions.create({
+    model: 'gemini-helium',
+    system_instruction:
+      'You are an evidence-based technical interview evaluator for NAKSHATARA AI. Return strictly valid JSON matching the requested schema.',
+    input: prompt,
+    store: false,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          executiveSummary: { type: 'string' },
+          strengths: { type: 'array', items: { type: 'string' } },
+          weaknesses: { type: 'array', items: { type: 'string' } },
+          questionEvaluations: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                questionNumber: { type: 'integer' },
+                candidateTranscript: { type: 'string' },
+                relevance: { type: 'number' },
+                correctness: { type: 'number' },
+                understanding: { type: 'number' },
+                completeness: { type: 'number' },
+                problemSolving: { type: 'number' },
+                practical: { type: 'number' },
+                communication: { type: 'number' },
+                feedback: { type: 'string' },
+                strengths: { type: 'array', items: { type: 'string' } },
+                missingConcepts: { type: 'array', items: { type: 'string' } },
+                suggestedAnswer: { type: 'string' },
+                improvementSuggestions: { type: 'array', items: { type: 'string' } },
+              },
+              required: [
+                'questionNumber',
+                'candidateTranscript',
+                'relevance',
+                'correctness',
+                'understanding',
+                'completeness',
+                'problemSolving',
+                'practical',
+                'communication',
+                'feedback',
+                'strengths',
+                'missingConcepts',
+                'suggestedAnswer',
+                'improvementSuggestions',
+              ],
+            },
+          },
+        },
+        required: ['executiveSummary', 'strengths', 'weaknesses', 'questionEvaluations'],
+      },
+    },
+  });
+
+  const raw = interaction.output_text?.trim();
+  if (!raw) throw new Error('Empty interview evaluation response returned.');
+  const parsed = JSON.parse(raw) as {
+    executiveSummary: string;
+    strengths: string[];
+    weaknesses: string[];
+    questionEvaluations: {
+      questionNumber: number;
+      candidateTranscript: string;
+      relevance: number;
+      correctness: number;
+      understanding: number;
+      completeness: number;
+      problemSolving: number;
+      practical: number;
+      communication: number;
+      feedback: string;
+      strengths: string[];
+      missingConcepts: string[];
+      suggestedAnswer: string;
+      improvementSuggestions: string[];
+    }[];
+  };
+
+  const clamp = (n: number) => Math.max(0, Math.min(100, Math.round(Number(n) || 0)));
+
+  const mapped: QuestionEvaluationItem[] = input.questions.map((q) => {
+    const found = parsed.questionEvaluations.find((e) => e.questionNumber === q.questionNumber);
+    const scores = {
+      relevance: clamp(found?.relevance ?? 0),
+      correctness: clamp(found?.correctness ?? 0),
+      understanding: clamp(found?.understanding ?? 0),
+      completeness: clamp(found?.completeness ?? 0),
+      problemSolving: clamp(found?.problemSolving ?? 0),
+      practical: clamp(found?.practical ?? 0),
+      communication: clamp(found?.communication ?? 0),
+    };
+    const totalScore = Math.round(
+      (scores.relevance +
+        scores.correctness +
+        scores.understanding +
+        scores.completeness +
+        scores.problemSolving +
+        scores.practical +
+        scores.communication) /
+        7
+    );
+    return {
+      questionNumber: q.questionNumber,
+      category: q.category,
+      difficulty: q.difficulty,
+      originalQuestion: q.question,
+      expectedCriteria: q.expectedCriteria,
+      candidateTranscript: found?.candidateTranscript || q.candidateTypedNotes || '[No answer captured]',
+      startSec: q.startSec,
+      endSec: q.endSec ?? q.startSec,
+      scores,
+      totalScore,
+      feedback: found?.feedback || 'Answer could not be evaluated from the captured transcript.',
+      strengths: found?.strengths || [],
+      missingConcepts: found?.missingConcepts || [],
+      suggestedAnswer: found?.suggestedAnswer || '',
+      improvementSuggestions: found?.improvementSuggestions || [],
+    };
+  });
+
+  return {
+    questionEvaluations: mapped,
+    executiveSummary: parsed.executiveSummary,
+    strengths: parsed.strengths,
+    weaknesses: parsed.weaknesses,
+  };
+}
+
+export async function generateTailoredInterviewQuestionsWithGemini(input: {
+  jobTitle: string;
+  interviewType: string;
+  jobDescription?: string;
+  requiredSkills?: string[];
+  count?: number;
+}): Promise<RecordingQuestionPrompt[]> {
+  const ai = getGeminiClient();
+  const targetCount = Math.max(3, Math.min(6, input.count ?? 4));
+  const skillsLine = input.requiredSkills?.length
+    ? `Required Skills: ${input.requiredSkills.join(', ')}`
+    : '';
+  const jdLine = input.jobDescription?.trim()
+    ? `Job Description Excerpt: ${input.jobDescription.trim().slice(0, 2500)}`
+    : '';
+
+  const interaction = await ai.interactions.create({
+    model: 'gemini-helium',
+    system_instruction:
+      'You are a senior hiring architect designing structured, bias-free technical interview questions. Return strictly valid JSON.',
+    input: [
+      `Design ${targetCount} structured interview questions tailored specifically for the following role.`,
+      `Role: ${input.jobTitle}`,
+      `Interview Type: ${input.interviewType}`,
+      skillsLine,
+      jdLine,
+      'Ensure each question tests practical depth, includes 2-3 objective expected criteria, and progresses from foundational to senior problem-solving.',
+    ]
+      .filter(Boolean)
+      .join('\n'),
+    store: false,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          questions: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                category: { type: 'string' },
+                difficulty: { type: 'string', enum: ['standard', 'senior'] },
+                question: { type: 'string' },
+                expectedCriteria: { type: 'array', items: { type: 'string' } },
+              },
+              required: ['category', 'difficulty', 'question', 'expectedCriteria'],
+            },
+          },
+        },
+        required: ['questions'],
+      },
+    },
+  });
+
+  const raw = interaction.output_text?.trim();
+  if (!raw) throw new Error('Empty tailored questions response from AI.');
+  const parsed = JSON.parse(raw) as {
+    questions: {
+      category: string;
+      difficulty: 'standard' | 'senior';
+      question: string;
+      expectedCriteria: string[];
+    }[];
+  };
+
+  if (!Array.isArray(parsed.questions) || parsed.questions.length === 0) {
+    throw new Error('AI did not return any tailored interview questions.');
+  }
+
+  return parsed.questions.slice(0, targetCount).map((q, idx) => ({
+    questionNumber: idx + 1,
+    category: q.category || 'Technical Depth',
+    difficulty: q.difficulty === 'senior' ? 'senior' : 'standard',
+    question: q.question,
+    expectedCriteria: Array.isArray(q.expectedCriteria) && q.expectedCriteria.length > 0
+      ? q.expectedCriteria.slice(0, 4)
+      : ['Clear rationale', 'Practical trade-offs'],
+    startSec: 0,
+  }));
+}
+
+export async function generateInterviewFollowUpWithGemini(input: {
+  jobTitle: string;
+  currentQuestion: string;
+  candidateNotes: string;
+  priorQuestions: string[];
+  nextQuestionNumber: number;
+}): Promise<RecordingQuestionPrompt> {
+  const ai = getGeminiClient();
+  const interaction = await ai.interactions.create({
+    model: 'gemini-helium',
+    system_instruction:
+      'You are an experienced technical interviewer asking ONE concise, targeted follow-up question based strictly on the candidate’s stated answer. Return strictly valid JSON.',
+    input: [
+      `Role: ${input.jobTitle}`,
+      `Previous question: ${input.currentQuestion}`,
+      `Candidate response / notes: ${input.candidateNotes.trim().slice(0, 2000)}`,
+      input.priorQuestions.length > 0 ? `Already asked:\n- ${input.priorQuestions.join('\n- ')}` : '',
+      'Ask one focused follow-up that probes deeper into trade-offs, edge cases, scaling, or measurable impact without repeating prior questions.',
+    ]
+      .filter(Boolean)
+      .join('\n\n'),
+    store: false,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          category: { type: 'string' },
+          difficulty: { type: 'string', enum: ['standard', 'senior'] },
+          question: { type: 'string' },
+          expectedCriteria: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['category', 'difficulty', 'question', 'expectedCriteria'],
+      },
+    },
+  });
+
+  const raw = interaction.output_text?.trim();
+  if (!raw) throw new Error('Empty follow-up response from AI.');
+  const parsed = JSON.parse(raw) as {
+    category: string;
+    difficulty: 'standard' | 'senior';
+    question: string;
+    expectedCriteria: string[];
+  };
+
+  return {
+    questionNumber: input.nextQuestionNumber,
+    category: parsed.category || 'Follow-Up Probe',
+    difficulty: parsed.difficulty === 'senior' ? 'senior' : 'standard',
+    question: parsed.question,
+    expectedCriteria: Array.isArray(parsed.expectedCriteria) && parsed.expectedCriteria.length > 0
+      ? parsed.expectedCriteria.slice(0, 4)
+      : ['Depth of reasoning', 'Concrete edge-case handling'],
+    startSec: 0,
+  };
+}
+
+
+
+
 
 
 

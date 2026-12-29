@@ -1,25 +1,37 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Briefcase,
   Calendar,
+  CheckCircle2,
   ClipboardList,
   Compass,
+  Download,
+  FileSignature,
   FileText,
   Gift,
+  Globe2,
   LayoutDashboard,
   MessageSquare,
   Mic,
   RefreshCw,
   Shield,
+  ShieldCheck,
   User,
+  Video,
+  X,
 } from 'lucide-react';
+import { downloadInterviewIcs } from '../utils/ics';
 import { PortalShell, type NavItem } from '../components/PortalShell';
 import { ErrorState, LoadingSkeleton, PermissionDeniedState, StatusLabel } from '../components/StateViews';
 import { MockInterviewRoom } from '../components/MockInterviewRoom';
 import { VideoPracticeRoom } from '../components/VideoPracticeRoom';
+import { ProctoredAiInterviewRoom } from '../components/ProctoredAiInterviewRoom';
+import { RecordedAiInterviewRoom } from '../components/RecordedAiInterviewRoom';
 import { SkillGapRoadmap } from '../components/SkillGapRoadmap';
 import { LiveMessagingHub } from '../components/LiveMessagingHub';
 import { CandidateAssistantBot } from '../components/CandidateAssistantBot';
+import { CandidateEligibilitySelfService } from '../components/GlobalEligibilityModule';
+import { ApplicationTimelineModal, CandidateResumeCoach } from '../components/CandidateResumeCoach';
 import { useAuth } from '../context/AuthContext';
 import { useRouter } from '../context/RouterContext';
 import { useRealtime } from '../context/RealtimeContext';
@@ -32,18 +44,21 @@ import type {
 } from '../../shared/types.ts';
 
 const CANDIDATE_NAV: NavItem[] = [
-  { label: 'Dashboard', path: '/candidate', icon: LayoutDashboard },
-  { label: 'Profile & Resume', path: '/candidate/profile', icon: User },
-  { label: 'Discover Jobs', path: '/candidate/jobs', icon: Briefcase },
-  { label: 'My Applications', path: '/candidate/applications', icon: FileText },
-  { label: 'Interviews', path: '/candidate/interviews', icon: Calendar },
-  { label: 'AI Mock Interview', path: '/candidate/mock-interview', icon: Mic },
-  { label: 'Skill-Gap Roadmap', path: '/candidate/roadmap', icon: Compass },
-  { label: 'Assessments', path: '/candidate/assessments', icon: ClipboardList },
-  { label: 'Offers', path: '/candidate/offers', icon: Gift },
-  { label: 'Live Messages', path: '/candidate/messages', icon: MessageSquare },
-  { label: 'AI Career Assistant', path: '/candidate/assistant', icon: MessageSquare },
-  { label: 'Privacy & Consent', path: '/candidate/privacy', icon: Shield },
+  { label: 'Dashboard', path: '/candidate', icon: LayoutDashboard, section: 'My Workspace' },
+  { label: 'Profile & Resume', path: '/candidate/profile', icon: User, section: 'My Workspace' },
+  { label: 'Discover Jobs', path: '/candidate/jobs', icon: Briefcase, section: 'My Workspace' },
+  { label: 'My Applications', path: '/candidate/applications', icon: FileText, section: 'My Workspace' },
+  { label: 'Interviews', path: '/candidate/interviews', icon: Calendar, section: 'Interviews & Prep' },
+  { label: 'Recorded AI Interview', path: '/candidate/recorded-interview', icon: Video, section: 'Interviews & Prep' },
+  { label: 'Proctored AI Interview', path: '/candidate/proctored-interview', icon: ShieldCheck, section: 'Interviews & Prep' },
+  { label: 'AI Mock Interview', path: '/candidate/mock-interview', icon: Mic, section: 'Interviews & Prep' },
+  { label: 'Assessments', path: '/candidate/assessments', icon: ClipboardList, section: 'Interviews & Prep' },
+  { label: 'Skill-Gap Roadmap', path: '/candidate/roadmap', icon: Compass, section: 'Career & Support' },
+  { label: 'AI Career Assistant', path: '/candidate/assistant', icon: MessageSquare, section: 'Career & Support' },
+  { label: 'Live Messages', path: '/candidate/messages', icon: MessageSquare, section: 'Career & Support' },
+  { label: 'Offers', path: '/candidate/offers', icon: Gift, section: 'Career & Support' },
+  { label: 'Work Auth & Eligibility', path: '/candidate/eligibility', icon: Globe2, section: 'Compliance & Privacy' },
+  { label: 'Privacy & Consent', path: '/candidate/privacy', icon: Shield, section: 'Compliance & Privacy' },
 ];
 
 interface PublicJobItem {
@@ -62,12 +77,62 @@ interface PublicJobItem {
 
 export const CandidatePortal: React.FC = () => {
   const { path, navigate } = useRouter();
-  const { apiFetch, hasPortal, user } = useAuth();
+  const { apiFetch, hasPortal, token, user } = useAuth();
   const { pipelineRevision } = useRealtime();
   const { notify } = useToast();
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [signOffer, setSignOffer] = useState<Offer | null>(null);
+  const [signedByName, setSignedByName] = useState('');
+  const [acceptChecked, setAcceptChecked] = useState(false);
+  const [signing, setSigning] = useState(false);
+  const [hasDrawnSig, setHasDrawnSig] = useState(false);
+  const [declineOffer, setDeclineOffer] = useState<Offer | null>(null);
+  const [declineReason, setDeclineReason] = useState('');
+  const [timelineAppId, setTimelineAppId] = useState<string | null>(null);
+  const sigCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const isDrawingRef = useRef(false);
+
+  const downloadOfferPdf = async (offer: Offer) => {
+    try {
+      const res = await fetch(`/api/candidate/offers/${encodeURIComponent(offer.id)}/pdf`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      if (!res.ok) throw new Error('Unable to download offer letter PDF.');
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `nakshatara-offer-${offer.id}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      notify('Offer letter PDF downloaded', 'success');
+    } catch (err) {
+      notify('Download failed', 'error', (err as Error).message);
+    }
+  };
+
+  const getCanvasPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = sigCanvasRef.current;
+    if (!canvas) return { x: 0, y: 0 };
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: ((e.clientX - rect.left) / rect.width) * canvas.width,
+      y: ((e.clientY - rect.top) / rect.height) * canvas.height,
+    };
+  };
+
+  const clearSignatureCanvas = () => {
+    const canvas = sigCanvasRef.current;
+    const ctx = canvas?.getContext('2d');
+    if (canvas && ctx) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+    }
+    setHasDrawnSig(false);
+  };
   const [data, setData] = useState<{
     profile: CandidateSelfView;
     profileCompleteness: number;
@@ -83,7 +148,7 @@ export const CandidatePortal: React.FC = () => {
 
   const [profileForm, setProfileForm] = useState({ headline: '', phone: '', location: '', skillsText: '', totalExperienceYears: 0, educationLevel: '' });
   const [resumeDraft, setResumeDraft] = useState({ fileName: 'my_resume_2026.pdf', fileType: 'pdf' as 'pdf' | 'docx' | 'txt', rawText: '' });
-  const [practiceTab, setPracticeTab] = useState<'video' | 'agent'>('video');
+  const [practiceTab, setPracticeTab] = useState<'video' | 'agent' | 'proctored'>('video');
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -317,6 +382,13 @@ export const CandidatePortal: React.FC = () => {
                   ))}
                 </div>
               </form>
+              <div className="lg:col-span-2">
+                <CandidateResumeCoach
+                  openJobs={data.openJobs}
+                  savedSkills={data.profile.skills}
+                  headline={data.profile.headline}
+                />
+              </div>
             </div>
           )}
 
@@ -359,12 +431,21 @@ export const CandidatePortal: React.FC = () => {
                     </div>
                     <StatusLabel status={app.publicStatusLabel} tone={app.stage === 'rejected' ? 'error' : 'success'} />
                   </div>
-                  <div className="mt-4 pt-3 border-t border-[#E7F0F5] flex flex-wrap gap-4 text-xs text-[#526872]">
-                    {app.stageTimeline.map((st, idx) => (
-                      <span key={idx}>
-                        <strong className="text-[#063B47]">{st.stage}</strong> · {new Date(st.date).toLocaleDateString()}
-                      </span>
-                    ))}
+                  <div className="mt-4 pt-3 border-t border-[#E7F0F5] flex flex-wrap items-center justify-between gap-3 text-xs text-[#526872]">
+                    <div className="flex flex-wrap gap-4">
+                      {app.stageTimeline.map((st, idx) => (
+                        <span key={idx}>
+                          <strong className="text-[#063B47]">{st.stage}</strong> · {new Date(st.date).toLocaleDateString()}
+                        </span>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setTimelineAppId(app.id)}
+                      className="px-3 py-1.5 rounded-lg border border-[#CFE3EA] bg-[#E7F3F8] hover:bg-[#D4EAF3] text-[#063B47] text-xs font-semibold"
+                    >
+                      View Full Timeline
+                    </button>
                   </div>
                 </div>
               ))}
@@ -373,6 +454,22 @@ export const CandidatePortal: React.FC = () => {
 
           {path === '/candidate/interviews' && (
             <div className="space-y-4">
+              <div className="rounded-2xl bg-[#063B47] text-white p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <p className="text-[11px] font-mono uppercase text-[#F0C43C] inline-flex items-center gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5" /> Real-Time ID Proof &amp; Proctoring
+                  </p>
+                  <p className="text-sm font-bold">Ready to attend your verified AI-proctored interview?</p>
+                  <p className="text-xs text-[#C7DFE7]">Complete ID proof + face match verification, active liveness check, and enter fullscreen locked mode.</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => navigate('/candidate/proctored-interview')}
+                  className="px-4 py-2.5 rounded-lg bg-[#2BB673] hover:bg-[#239C62] text-white text-xs font-bold shrink-0"
+                >
+                  Open Verified Interview Gate
+                </button>
+              </div>
               {data.interviews.length === 0 ? (
                 <div className="glass-panel rounded-2xl p-8 text-center text-sm text-[#526872]">No interviews scheduled yet.</div>
               ) : (
@@ -382,11 +479,47 @@ export const CandidatePortal: React.FC = () => {
                       <h3 className="text-base font-semibold text-[#063B47]">{iv.jobTitle} — {iv.round}</h3>
                       <p className="text-xs text-[#526872] mt-1 font-mono">{iv.scheduledDate} · {iv.scheduledTime} · {iv.mode}</p>
                     </div>
-                    <StatusLabel status={iv.status} tone="success" />
+                    <div className="flex flex-wrap items-center gap-2">
+                      <StatusLabel status={iv.status} tone="success" />
+                      {iv.status !== 'cancelled' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            downloadInterviewIcs({
+                              id: iv.id,
+                              jobTitle: iv.jobTitle,
+                              round: iv.round,
+                              scheduledDate: iv.scheduledDate,
+                              scheduledTime: iv.scheduledTime,
+                              durationMinutes: 60,
+                              mode: iv.mode,
+                              meetingLink: iv.meetingLink,
+                            });
+                            notify('Calendar invite downloaded (.ics)', 'success');
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DCE7EE] bg-white text-[#0D6472] text-xs font-semibold hover:border-[#0D6472]"
+                        >
+                          <Download className="w-3.5 h-3.5" /> Add to Calendar (.ics)
+                        </button>
+                      )}
+                      {iv.status === 'scheduled' && (
+                        <button
+                          type="button"
+                          onClick={() => navigate('/candidate/proctored-interview')}
+                          className="px-3 py-1.5 rounded-lg bg-[#063B47] text-white text-xs font-semibold"
+                        >
+                          Verify ID &amp; Attend
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ))
               )}
             </div>
+          )}
+
+          {path === '/candidate/proctored-interview' && (
+            <ProctoredAiInterviewRoom openJobs={data.openJobs} />
           )}
 
           {path === '/candidate/mock-interview' && (
@@ -410,9 +543,20 @@ export const CandidatePortal: React.FC = () => {
                 >
                   Live AI Mock Interview
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setPracticeTab('proctored')}
+                  className={`px-4 py-2 rounded-lg text-xs font-semibold transition-colors ${
+                    practiceTab === 'proctored' ? 'bg-[#063B47] text-white' : 'text-[#526872] hover:text-[#063B47]'
+                  }`}
+                >
+                  Proctored AI &amp; ID Guard
+                </button>
               </div>
               {practiceTab === 'video' ? (
                 <VideoPracticeRoom openJobs={data.openJobs} />
+              ) : practiceTab === 'proctored' ? (
+                <ProctoredAiInterviewRoom openJobs={data.openJobs} />
               ) : (
                 <MockInterviewRoom openJobs={data.openJobs} />
               )}
@@ -455,16 +599,306 @@ export const CandidatePortal: React.FC = () => {
           )}
 
           {path === '/candidate/offers' && (
-            <div className="glass-panel rounded-2xl p-8 text-center">
+            <div className="space-y-4">
               {data.offers.length === 0 ? (
-                <p className="text-sm text-[#526872]">No released offers at this stage. Released offer letters appear strictly here.</p>
+                <div className="glass-panel rounded-2xl p-8 text-center">
+                  <p className="text-sm text-[#526872]">No released offers at this stage. Released offer letters appear strictly here.</p>
+                </div>
               ) : (
-                data.offers.map((o) => (
-                  <div key={o.id} className="text-left space-y-1">
-                    <p className="font-semibold text-[#063B47]">{o.jobTitle}</p>
-                    <p className="font-mono text-sm text-[#1D8F59]">₹{o.annualCompensation.toLocaleString('en-IN')} / yr</p>
+                data.offers.map((o) => {
+                  const bonusAmt = Math.round((o.annualCompensation * o.bonusPercent) / 100);
+                  return (
+                    <article key={o.id} className="glass-panel rounded-2xl p-6 space-y-4">
+                      <div className="flex flex-wrap items-start justify-between gap-4">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="text-lg font-bold text-[#063B47]">{o.jobTitle}</h3>
+                            <StatusLabel
+                              status={o.status}
+                              tone={o.status === 'accepted' ? 'success' : o.status === 'declined' ? 'error' : 'info'}
+                            />
+                          </div>
+                          <p className="text-xs text-[#526872] mt-1">
+                            {o.department} · {o.location} · Joining {o.joiningDate}
+                          </p>
+                        </div>
+                        <div className="text-left sm:text-right">
+                          <p className="text-[10px] font-mono text-[#526872]">ANNUAL FIXED CTC</p>
+                          <p className="font-mono text-2xl font-bold text-[#1D8F59]">
+                            ₹{o.annualCompensation.toLocaleString('en-IN')}
+                          </p>
+                          <p className="text-[11px] text-[#526872]">
+                            + {o.bonusPercent}% bonus (₹{bonusAmt.toLocaleString('en-IN')})
+                            {o.equityGrant ? ` · ${o.equityGrant}` : ''}
+                          </p>
+                        </div>
+                      </div>
+
+                      {o.status === 'accepted' && o.signedByName && (
+                        <>
+                          <div className="rounded-xl bg-[#E8F8F0] border border-[#BCEAD2] px-4 py-3 text-xs text-[#146B41] flex flex-wrap items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1.5 font-semibold">
+                              <CheckCircle2 className="w-4 h-4" />
+                              E-signed by {o.signedByName} on {o.signedAt ? new Date(o.signedAt).toLocaleString() : 'record'}
+                            </span>
+                            {o.signatureHash && (
+                              <span className="font-mono text-[10px] bg-white/80 px-2 py-0.5 rounded border border-[#BCEAD2]">
+                                SHA-256: {o.signatureHash.slice(0, 16)}…
+                              </span>
+                            )}
+                          </div>
+                          {o.onboardingChecklist && o.onboardingChecklist.length > 0 && (
+                            <div className="rounded-xl border border-[#DCE7EE] dark:border-[#244454] bg-[#F8FBFD] dark:bg-[#122630] p-4 space-y-2.5 text-xs">
+                              <div className="flex items-center justify-between gap-2">
+                                <h4 className="font-bold text-[#063B47] dark:text-[#E6F0F4]">Post-Hire Onboarding Checklist</h4>
+                                <span className="font-mono text-[11px] font-bold text-[#0D6472] dark:text-[#66C7DC]">
+                                  {o.onboardingChecklist.filter((t) => t.completed).length}/{o.onboardingChecklist.length} complete
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                {o.onboardingChecklist.map((task) => {
+                                  const isCandidateOwned = !task.owner || task.owner === 'candidate';
+                                  return (
+                                    <button
+                                      key={task.id}
+                                      type="button"
+                                      disabled={!isCandidateOwned}
+                                      onClick={async () => {
+                                        if (!isCandidateOwned) return;
+                                        try {
+                                          await apiFetch(`/api/candidate/offers/${encodeURIComponent(o.id)}/onboarding`, {
+                                            method: 'PATCH',
+                                            body: JSON.stringify({ taskId: task.id, completed: !task.completed }),
+                                          });
+                                          notify('Onboarding task updated', 'success');
+                                          loadData();
+                                        } catch (err) {
+                                          notify('Could not update task', 'error', (err as Error).message);
+                                        }
+                                      }}
+                                      className={`flex items-start gap-2 text-left px-3 py-2 rounded-lg border transition-colors ${
+                                        task.completed
+                                          ? 'border-[#BCEAD2] bg-[#F2FBF6] dark:bg-[#0E291F] dark:border-[#1E6145]'
+                                          : isCandidateOwned
+                                          ? 'border-[#DCE7EE] bg-white hover:border-[#0D6472] dark:bg-[#0E1F27] dark:border-[#244454]'
+                                          : 'border-[#E7F0F5] bg-[#F3F8FB]/60 opacity-75 cursor-default dark:bg-[#0E1F27]/60'
+                                      }`}
+                                    >
+                                      <CheckCircle2
+                                        className={`w-4 h-4 shrink-0 mt-0.5 ${
+                                          task.completed ? 'text-[#1D8F59] dark:text-[#6EE0A7]' : 'text-[#9BB0BA]'
+                                        }`}
+                                      />
+                                      <span className={task.completed ? 'line-through text-[#526872]' : 'text-[#063B47] dark:text-[#E6F0F4]'}>
+                                        {task.item}
+                                        {!isCandidateOwned && (
+                                          <span className="ml-1.5 text-[10px] font-bold uppercase text-[#526872]">
+                                            ({task.owner})
+                                          </span>
+                                        )}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+                        </>
+                      )}
+
+                      {o.status === 'declined' && (
+                        <div className="rounded-xl bg-[#FDECEA] border border-[#F6C8C3] px-4 py-3 text-xs text-[#C93628]">
+                          Offer declined{o.declinedReason ? `: ${o.declinedReason}` : '.'}
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#E7F0F5]">
+                        <button
+                          type="button"
+                          onClick={() => void downloadOfferPdf(o)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#DCE7EE] bg-white text-xs font-semibold text-[#063B47] hover:border-[#0D6472]"
+                        >
+                          <Download className="w-3.5 h-3.5 text-[#0D6472]" /> Download PDF Offer
+                        </button>
+                        {o.status === 'released' && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSignOffer(o);
+                                setSignedByName(data.profile.name || user?.name || '');
+                                setAcceptChecked(false);
+                                setHasDrawnSig(false);
+                              }}
+                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#2BB673] hover:bg-[#239C62] text-white text-xs font-bold"
+                            >
+                              <FileSignature className="w-3.5 h-3.5" /> Accept &amp; E-Sign
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDeclineOffer(o);
+                                setDeclineReason('');
+                              }}
+                              className="px-3.5 py-2 rounded-lg border border-[#E02D30]/40 text-[#C62427] text-xs font-semibold hover:bg-[#E02D30]/10"
+                            >
+                              Decline Offer
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </article>
+                  );
+                })
+              )}
+
+              {/* E-Signature Modal */}
+              {signOffer && (
+                <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center bg-[#063B47]/60 backdrop-blur-xs p-4">
+                  <div className="bg-white rounded-2xl max-w-lg w-full shadow-2xl border border-[#DCE7EE] overflow-hidden">
+                    <header className="bg-[#063B47] text-white px-5 py-4 flex items-center justify-between">
+                      <div>
+                        <h3 className="text-base font-bold">Accept &amp; Electronically Sign Offer</h3>
+                        <p className="text-[11px] text-[#B8DCE4]">{signOffer.jobTitle} · ₹{signOffer.annualCompensation.toLocaleString('en-IN')}/yr</p>
+                      </div>
+                      <button type="button" onClick={() => setSignOffer(null)} className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20">
+                        <X className="w-4 h-4" />
+                      </button>
+                    </header>
+                    <div className="p-5 space-y-4 text-xs">
+                      <label className="block space-y-1">
+                        <span className="font-semibold text-[#063B47]">Full Legal Name</span>
+                        <input
+                          value={signedByName}
+                          onChange={(e) => setSignedByName(e.target.value)}
+                          placeholder="Type your full legal name"
+                          className="w-full rounded-xl border border-[#DCE7EE] px-3 py-2 text-sm text-[#063B47]"
+                        />
+                      </label>
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <span className="font-semibold text-[#063B47]">Draw Signature (optional)</span>
+                          <button type="button" onClick={clearSignatureCanvas} className="text-[11px] text-[#0D6472] hover:underline font-semibold">
+                            Clear
+                          </button>
+                        </div>
+                        <canvas
+                          ref={sigCanvasRef}
+                          width={460}
+                          height={120}
+                          onPointerDown={(e) => {
+                            const ctx = sigCanvasRef.current?.getContext('2d');
+                            if (!ctx) return;
+                            const pt = getCanvasPoint(e);
+                            isDrawingRef.current = true;
+                            ctx.strokeStyle = '#063B47';
+                            ctx.lineWidth = 2.4;
+                            ctx.lineCap = 'round';
+                            ctx.beginPath();
+                            ctx.moveTo(pt.x, pt.y);
+                          }}
+                          onPointerMove={(e) => {
+                            if (!isDrawingRef.current) return;
+                            const ctx = sigCanvasRef.current?.getContext('2d');
+                            if (!ctx) return;
+                            const pt = getCanvasPoint(e);
+                            ctx.lineTo(pt.x, pt.y);
+                            ctx.stroke();
+                            setHasDrawnSig(true);
+                          }}
+                          onPointerUp={() => { isDrawingRef.current = false; }}
+                          onPointerLeave={() => { isDrawingRef.current = false; }}
+                          className="w-full h-[120px] rounded-xl border-2 border-dashed border-[#DCE7EE] bg-[#F8FBFD] touch-none cursor-crosshair"
+                        />
+                      </div>
+                      <label className="flex items-start gap-2.5 cursor-pointer text-[#526872]">
+                        <input
+                          type="checkbox"
+                          checked={acceptChecked}
+                          onChange={(e) => setAcceptChecked(e.target.checked)}
+                          className="mt-0.5 accent-[#2BB673]"
+                        />
+                        <span>I confirm that I accept the terms of this employment offer and agree that my typed name and optional drawn signature constitute my electronic signature.</span>
+                      </label>
+                      <div className="flex justify-end gap-2 pt-2">
+                        <button type="button" onClick={() => setSignOffer(null)} className="px-4 py-2 rounded-lg border border-[#DCE7EE] text-[#526872] font-semibold">
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={signing || signedByName.trim().length < 2 || !acceptChecked}
+                          onClick={async () => {
+                            setSigning(true);
+                            try {
+                              const sigUrl = hasDrawnSig && sigCanvasRef.current
+                                ? sigCanvasRef.current.toDataURL('image/png')
+                                : undefined;
+                              await apiFetch(`/api/candidate/offers/${encodeURIComponent(signOffer.id)}/sign`, {
+                                method: 'POST',
+                                body: JSON.stringify({
+                                  signedByName: signedByName.trim(),
+                                  accepted: true,
+                                  signatureDataUrl: sigUrl,
+                                }),
+                              });
+                              notify('Offer accepted & e-signed!', 'success', 'Your signed PDF certificate is now ready to download.');
+                              setSignOffer(null);
+                              loadData();
+                            } catch (err) {
+                              notify('Could not sign offer', 'error', (err as Error).message);
+                            } finally {
+                              setSigning(false);
+                            }
+                          }}
+                          className="px-4 py-2 rounded-lg bg-[#2BB673] hover:bg-[#239C62] text-white font-bold disabled:opacity-50"
+                        >
+                          {signing ? 'Signing…' : 'Confirm & E-Sign'}
+                        </button>
+                      </div>
+                    </div>
                   </div>
-                ))
+                </div>
+              )}
+
+              {/* Decline Offer Modal */}
+              {declineOffer && (
+                <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center bg-[#063B47]/60 backdrop-blur-xs p-4">
+                  <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-[#DCE7EE] p-5 space-y-4 text-xs">
+                    <h3 className="text-base font-bold text-[#063B47]">Decline Offer</h3>
+                    <p className="text-[#526872]">Are you sure you want to decline the offer for <strong>{declineOffer.jobTitle}</strong>? You may share an optional reason with the recruiting team.</p>
+                    <textarea
+                      rows={3}
+                      value={declineReason}
+                      onChange={(e) => setDeclineReason(e.target.value)}
+                      placeholder="Optional note (e.g., accepted another opportunity, timing)..."
+                      className="w-full rounded-xl border border-[#DCE7EE] px-3 py-2"
+                    />
+                    <div className="flex justify-end gap-2">
+                      <button type="button" onClick={() => setDeclineOffer(null)} className="px-3.5 py-2 rounded-lg border border-[#DCE7EE] text-[#526872] font-semibold">
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await apiFetch(`/api/candidate/offers/${encodeURIComponent(declineOffer.id)}/decline`, {
+                              method: 'POST',
+                              body: JSON.stringify({ reason: declineReason.trim() || undefined }),
+                            });
+                            notify('Offer declined', 'warning');
+                            setDeclineOffer(null);
+                            loadData();
+                          } catch (err) {
+                            notify('Action failed', 'error', (err as Error).message);
+                          }
+                        }}
+                        className="px-4 py-2 rounded-lg bg-[#C93628] text-white font-bold"
+                      >
+                        Confirm Decline
+                      </button>
+                    </div>
+                  </div>
+                </div>
               )}
             </div>
           )}
@@ -525,6 +959,8 @@ export const CandidatePortal: React.FC = () => {
               </div>
             </div>
           )}
+          {path === '/candidate/eligibility' && <CandidateEligibilitySelfService />}
+          {path === '/candidate/recorded-interview' && <RecordedAiInterviewRoom openJobs={data.openJobs} />}
           {path !== '/candidate/assistant' && (
             <CandidateAssistantBot
               mode="floating"
@@ -536,6 +972,10 @@ export const CandidatePortal: React.FC = () => {
           )}
         </>
       )}
+      <ApplicationTimelineModal
+        applicationId={timelineAppId}
+        onClose={() => setTimelineAppId(null)}
+      />
     </PortalShell>
   );
 };

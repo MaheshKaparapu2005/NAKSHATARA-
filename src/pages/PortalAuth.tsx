@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { CheckCircle2, Eye, EyeOff, X } from 'lucide-react';
 import { NakshataraLogo } from '../components/NakshataraLogo';
+import { ThemeToggle } from '../components/ThemeToggle';
 import { useRouter } from '../context/RouterContext';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../components/ToastProvider';
@@ -326,7 +327,7 @@ export const PortalLoginPage: React.FC<PortalLoginProps> = ({ portal }) => {
           >
             <X className="w-4.5 h-4.5" />
           </button>
-          <div className="w-10" />
+          <ThemeToggle variant="labeled" />
         </div>
 
         {/* Center Auth Module */}

@@ -1,0 +1,448 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == '23na1a5451.lingayas@limat.edu.in' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidUserProfile(data) {
+      return data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        data.uid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.portal in ['candidate', 'hr', 'admin'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidInterviewSummary(data) {
+      return data.recordingId is string && data.recordingId.size() >= 4 && data.recordingId.size() <= 80 &&
+        data.recordingId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.ownerUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.candidateName is string && data.candidateName.size() >= 1 && data.candidateName.size() <= 120 &&
+        data.jobTitle is string && data.jobTitle.size() >= 1 && data.jobTitle.size() <= 160 &&
+        data.status in ['in_progress', 'completed', 'analysis_pending', 'analysis_completed', 'archived'] &&
+        data.decision in ['pending', 'approve_next_round', 'submit_to_client', 'request_another_interview', 'hold', 'reject_documented'] &&
+        (!('overallScore' in data) || (data.overallScore is number && data.overallScore >= 0 && data.overallScore <= 100)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDecision(data) {
+      return data.decisionId is string && data.decisionId.size() >= 4 && data.decisionId.size() <= 80 &&
+        data.decisionId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.recordingId is string && data.recordingId.size() >= 4 && data.recordingId.size() <= 80 &&
+        data.recordingId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.reviewerUid is string && data.reviewerUid.size() >= 1 && data.reviewerUid.size() <= 128 &&
+        data.reviewerUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.decision in ['approve_next_round', 'submit_to_client', 'request_another_interview', 'hold', 'reject_documented'] &&
+        data.notes is string && data.notes.size() >= 3 && data.notes.size() <= 1500 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.notificationId is string && data.notificationId.size() >= 4 && data.notificationId.size() <= 80 &&
+        data.notificationId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.recipientUid is string && data.recipientUid.size() >= 1 && data.recipientUid.size() <= 128 &&
+        data.recipientUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
+        data.message is string && data.message.size() >= 1 && data.message.size() <= 600 &&
+        data.read is bool &&
+        data.createdAt is timestamp;
+    }
+
+    // Admin sentinel registry (read own doc only, never writable from client SDK)
+    match /admins/{userId} {
+      allow get: if isVerified() && isValidId(userId) && request.auth.uid == userId;
+      allow list, create, update, delete: if false;
+    }
+
+    // Private User Profiles (PII strictly owner or verified Admin)
+    match /users/{userId} {
+      allow get: if isVerified() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(userId) &&
+        incoming().keys().hasAll(['uid', 'displayName', 'email', 'portal', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['uid', 'displayName', 'email', 'portal', 'createdAt', 'updatedAt']) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().uid == userId &&
+        incoming().portal == 'candidate' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            request.auth.uid == userId &&
+            incoming().portal == existing().portal &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // Interview Recording Summaries (compact docs; media binaries stay in private server storage)
+    match /interviews/{recordingId} {
+      allow get: if isVerified() && isValidId(recordingId) && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isVerified() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(recordingId) &&
+        incoming().keys().hasAll(['recordingId', 'ownerUid', 'candidateName', 'jobTitle', 'status', 'decision', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['recordingId', 'ownerUid', 'candidateName', 'jobTitle', 'status', 'overallScore', 'decision', 'createdAt', 'updatedAt']) &&
+        isValidInterviewSummary(incoming()) &&
+        incoming().recordingId == recordingId &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().status == 'in_progress' &&
+        incoming().decision == 'pending' &&
+        !('overallScore' in incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(recordingId) &&
+        isValidInterviewSummary(incoming()) &&
+        incoming().recordingId == existing().recordingId &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            existing().status != 'archived' &&
+            existing().ownerUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+            incoming().status in ['in_progress', 'completed']
+          )
+        );
+      allow delete: if isVerified() && isValidId(recordingId) && (existing().ownerUid == request.auth.uid || isAdmin());
+
+      // Immutable HR Decisions subcollection gated on parent interview
+      match /decisions/{decisionId} {
+        allow get: if isVerified() && isValidId(recordingId) && isValidId(decisionId) && (
+          isAdmin() ||
+          get(/databases/$(database)/documents/interviews/$(recordingId)).data.ownerUid == request.auth.uid
+        );
+        allow list: if isAdmin();
+        allow create: if isAdmin() && isValidId(recordingId) && isValidId(decisionId) &&
+          incoming().keys().hasAll(['decisionId', 'recordingId', 'reviewerUid', 'decision', 'notes', 'createdAt']) &&
+          incoming().keys().hasOnly(['decisionId', 'recordingId', 'reviewerUid', 'decision', 'notes', 'createdAt']) &&
+          isValidDecision(incoming()) &&
+          incoming().decisionId == decisionId &&
+          incoming().recordingId == recordingId &&
+          incoming().reviewerUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          exists(/databases/$(database)/documents/interviews/$(recordingId));
+        allow update, delete: if false;
+      }
+    }
+
+    function isValidRubricTemplate(data) {
+      return data.rubricId is string && data.rubricId.size() >= 4 && data.rubricId.size() <= 80 &&
+        data.rubricId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.ownerUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 100 &&
+        (!('clientName' in data) || (data.clientName is string && data.clientName.size() <= 120)) &&
+        data.technicalKnowledge is number && data.technicalKnowledge >= 0 && data.technicalKnowledge <= 100 &&
+        data.answerCorrectness is number && data.answerCorrectness >= 0 && data.answerCorrectness <= 100 &&
+        data.problemSolving is number && data.problemSolving >= 0 && data.problemSolving <= 100 &&
+        data.answerRelevance is number && data.answerRelevance >= 0 && data.answerRelevance <= 100 &&
+        data.answerCompleteness is number && data.answerCompleteness >= 0 && data.answerCompleteness <= 100 &&
+        data.communicationClarity is number && data.communicationClarity >= 0 && data.communicationClarity <= 100 &&
+        (data.technicalKnowledge + data.answerCorrectness + data.problemSolving + data.answerRelevance + data.answerCompleteness + data.communicationClarity) == 100 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidClientLinkSummary(data) {
+      return data.linkId is string && data.linkId.size() >= 4 && data.linkId.size() <= 80 &&
+        data.linkId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.ownerUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.label is string && data.label.size() >= 2 && data.label.size() <= 120 &&
+        data.clientName is string && data.clientName.size() >= 2 && data.clientName.size() <= 120 &&
+        data.candidateCount is number && data.candidateCount >= 1 && data.candidateCount <= 10 &&
+        data.passcodeProtected is bool &&
+        data.revoked is bool &&
+        data.expiresAt is string && data.expiresAt.size() >= 8 && data.expiresAt.size() <= 64 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Recipient-isolated Cross-Portal Notifications
+    match /notifications/{notificationId} {
+      allow get: if isVerified() && isValidId(notificationId) && (existing().recipientUid == request.auth.uid || isAdmin());
+      allow list: if isVerified() && (resource.data.recipientUid == request.auth.uid || isAdmin());
+      allow create: if isAdmin() && isValidId(notificationId) &&
+        incoming().keys().hasAll(['notificationId', 'recipientUid', 'title', 'message', 'read', 'createdAt']) &&
+        incoming().keys().hasOnly(['notificationId', 'recipientUid', 'title', 'message', 'read', 'createdAt']) &&
+        isValidNotification(incoming()) &&
+        incoming().notificationId == notificationId &&
+        incoming().read == false &&
+        incoming().createdAt == request.time;
+      allow update: if isVerified() && isValidId(notificationId) &&
+        isValidNotification(incoming()) &&
+        incoming().notificationId == existing().notificationId &&
+        incoming().recipientUid == existing().recipientUid &&
+        incoming().createdAt == existing().createdAt &&
+        existing().recipientUid == request.auth.uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+      allow delete: if isVerified() && isValidId(notificationId) && (existing().recipientUid == request.auth.uid || isAdmin());
+    }
+
+    // Reusable Scoring Rubric Templates (owner or verified Admin)
+    match /rubrics/{rubricId} {
+      allow get: if isVerified() && isValidId(rubricId) && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isVerified() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(rubricId) &&
+        incoming().keys().hasAll(['rubricId', 'ownerUid', 'name', 'technicalKnowledge', 'answerCorrectness', 'problemSolving', 'answerRelevance', 'answerCompleteness', 'communicationClarity', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['rubricId', 'ownerUid', 'name', 'clientName', 'technicalKnowledge', 'answerCorrectness', 'problemSolving', 'answerRelevance', 'answerCompleteness', 'communicationClarity', 'createdAt', 'updatedAt']) &&
+        isValidRubricTemplate(incoming()) &&
+        incoming().rubricId == rubricId &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(rubricId) &&
+        isValidRubricTemplate(incoming()) &&
+        incoming().rubricId == existing().rubricId &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (existing().ownerUid == request.auth.uid || isAdmin());
+      allow delete: if isVerified() && isValidId(rubricId) && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // Non-sensitive Client Shortlist Link Metadata (no passcodes, tokens, or candidate PII)
+    match /clientLinks/{linkId} {
+      allow get: if isVerified() && isValidId(linkId) && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isVerified() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(linkId) &&
+        incoming().keys().hasAll(['linkId', 'ownerUid', 'label', 'clientName', 'candidateCount', 'passcodeProtected', 'revoked', 'expiresAt', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['linkId', 'ownerUid', 'label', 'clientName', 'candidateCount', 'passcodeProtected', 'revoked', 'expiresAt', 'createdAt', 'updatedAt']) &&
+        isValidClientLinkSummary(incoming()) &&
+        incoming().linkId == linkId &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().revoked == false &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(linkId) &&
+        isValidClientLinkSummary(incoming()) &&
+        incoming().linkId == existing().linkId &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (existing().ownerUid == request.auth.uid || isAdmin()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['revoked', 'updatedAt']);
+      allow delete: if isVerified() && isValidId(linkId) && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    function isValidJobSummary(data) {
+      return data.jobId is string && data.jobId.size() >= 4 && data.jobId.size() <= 80 &&
+        data.jobId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.ownerUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 160 &&
+        data.department is string && data.department.size() >= 1 && data.department.size() <= 100 &&
+        data.location is string && data.location.size() >= 1 && data.location.size() <= 120 &&
+        data.status in ['draft', 'open', 'paused', 'closed'] &&
+        data.skillCount is number && data.skillCount >= 0 && data.skillCount <= 100 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCandidateSummary(data) {
+      return data.candidateId is string && data.candidateId.size() >= 4 && data.candidateId.size() <= 80 &&
+        data.candidateId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.ownerUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 120 &&
+        data.headline is string && data.headline.size() >= 1 && data.headline.size() <= 160 &&
+        data.source is string && data.source.size() >= 1 && data.source.size() <= 80 &&
+        data.experienceYears is number && data.experienceYears >= 0 && data.experienceYears <= 60 &&
+        data.skillCount is number && data.skillCount >= 0 && data.skillCount <= 100 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidOfferSummary(data) {
+      return data.offerId is string && data.offerId.size() >= 4 && data.offerId.size() <= 80 &&
+        data.offerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.ownerUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.jobTitle is string && data.jobTitle.size() >= 2 && data.jobTitle.size() <= 160 &&
+        data.candidateName is string && data.candidateName.size() >= 2 && data.candidateName.size() <= 120 &&
+        data.status in ['draft', 'pending_approval', 'released', 'accepted', 'declined'] &&
+        data.currency is string && data.currency.size() >= 3 && data.currency.size() <= 8 &&
+        data.annualCompensation is number && data.annualCompensation >= 0 && data.annualCompensation <= 50000000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Compact Job Requisition Summaries (owner or verified Admin)
+    match /jobs/{jobId} {
+      allow get: if isVerified() && isValidId(jobId) && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isVerified() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(jobId) &&
+        incoming().keys().hasAll(['jobId', 'ownerUid', 'title', 'department', 'location', 'status', 'skillCount', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['jobId', 'ownerUid', 'title', 'department', 'location', 'status', 'skillCount', 'createdAt', 'updatedAt']) &&
+        isValidJobSummary(incoming()) &&
+        incoming().jobId == jobId &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(jobId) &&
+        isValidJobSummary(incoming()) &&
+        incoming().jobId == existing().jobId &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (existing().ownerUid == request.auth.uid || isAdmin());
+      allow delete: if isVerified() && isValidId(jobId) && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // Compact Candidate Summaries (strictly owner or verified Admin; no raw resumes/notes/PII contact)
+    match /candidates/{candidateId} {
+      allow get: if isVerified() && isValidId(candidateId) && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isVerified() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(candidateId) &&
+        incoming().keys().hasAll(['candidateId', 'ownerUid', 'name', 'headline', 'source', 'experienceYears', 'skillCount', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['candidateId', 'ownerUid', 'name', 'headline', 'source', 'experienceYears', 'skillCount', 'createdAt', 'updatedAt']) &&
+        isValidCandidateSummary(incoming()) &&
+        incoming().candidateId == candidateId &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(candidateId) &&
+        isValidCandidateSummary(incoming()) &&
+        incoming().candidateId == existing().candidateId &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (existing().ownerUid == request.auth.uid || isAdmin());
+      allow delete: if isVerified() && isValidId(candidateId) && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // Compact Offer Status Summaries (strictly owner or verified Admin; no signature blobs)
+    match /offers/{offerId} {
+      allow get: if isVerified() && isValidId(offerId) && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isVerified() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(offerId) &&
+        incoming().keys().hasAll(['offerId', 'ownerUid', 'jobTitle', 'candidateName', 'status', 'currency', 'annualCompensation', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['offerId', 'ownerUid', 'jobTitle', 'candidateName', 'status', 'currency', 'annualCompensation', 'createdAt', 'updatedAt']) &&
+        isValidOfferSummary(incoming()) &&
+        incoming().offerId == offerId &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(offerId) &&
+        isValidOfferSummary(incoming()) &&
+        incoming().offerId == existing().offerId &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (existing().ownerUid == request.auth.uid || isAdmin());
+      allow delete: if isVerified() && isValidId(offerId) && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    function isValidPanelScorecardSummary(data) {
+      return data.interviewId is string && data.interviewId.size() >= 4 && data.interviewId.size() <= 80 &&
+        data.interviewId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.ownerUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.candidateName is string && data.candidateName.size() >= 1 && data.candidateName.size() <= 120 &&
+        data.jobTitle is string && data.jobTitle.size() >= 1 && data.jobTitle.size() <= 160 &&
+        data.weightedAverageScore is number && data.weightedAverageScore >= 0 && data.weightedAverageScore <= 100 &&
+        data.overallAverage is number && data.overallAverage >= 0 && data.overallAverage <= 5 &&
+        data.totalVotes is number && data.totalVotes >= 0 && data.totalVotes <= 100 &&
+        data.consensus in ['consensus_hire', 'consensus_hold', 'consensus_no_hire', 'split', 'pending'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPanelWeights(data) {
+      return data.interviewId is string && data.interviewId.size() >= 4 && data.interviewId.size() <= 80 &&
+        data.interviewId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.ownerUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.technical is number && data.technical >= 0 && data.technical <= 100 &&
+        data.problemSolving is number && data.problemSolving >= 0 && data.problemSolving <= 100 &&
+        data.architecture is number && data.architecture >= 0 && data.architecture <= 100 &&
+        data.communication is number && data.communication >= 0 && data.communication <= 100 &&
+        data.roleAlignment is number && data.roleAlignment >= 0 && data.roleAlignment <= 100 &&
+        (data.technical + data.problemSolving + data.architecture + data.communication + data.roleAlignment) == 100 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Aggregated Multi-Interviewer Panel Scorecard Summaries (owner or verified Admin)
+    match /panelScorecards/{interviewId} {
+      allow get: if isVerified() && isValidId(interviewId) && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isVerified() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(interviewId) &&
+        incoming().keys().hasAll(['interviewId', 'ownerUid', 'candidateName', 'jobTitle', 'weightedAverageScore', 'overallAverage', 'totalVotes', 'consensus', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['interviewId', 'ownerUid', 'candidateName', 'jobTitle', 'weightedAverageScore', 'overallAverage', 'totalVotes', 'consensus', 'createdAt', 'updatedAt']) &&
+        isValidPanelScorecardSummary(incoming()) &&
+        incoming().interviewId == interviewId &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(interviewId) &&
+        isValidPanelScorecardSummary(incoming()) &&
+        incoming().interviewId == existing().interviewId &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (existing().ownerUid == request.auth.uid || isAdmin());
+      allow delete: if isVerified() && isValidId(interviewId) && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // Per-Interview Weighted Rubric Configurations (owner or verified Admin; sum must equal 100)
+    match /panelWeights/{interviewId} {
+      allow get: if isVerified() && isValidId(interviewId) && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isVerified() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(interviewId) &&
+        incoming().keys().hasAll(['interviewId', 'ownerUid', 'technical', 'problemSolving', 'architecture', 'communication', 'roleAlignment', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['interviewId', 'ownerUid', 'technical', 'problemSolving', 'architecture', 'communication', 'roleAlignment', 'createdAt', 'updatedAt']) &&
+        isValidPanelWeights(incoming()) &&
+        incoming().interviewId == interviewId &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(interviewId) &&
+        isValidPanelWeights(incoming()) &&
+        incoming().interviewId == existing().interviewId &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (existing().ownerUid == request.auth.uid || isAdmin());
+      allow delete: if isVerified() && isValidId(interviewId) && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+  }
+}

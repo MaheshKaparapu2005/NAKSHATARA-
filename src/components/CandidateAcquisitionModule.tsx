@@ -30,6 +30,7 @@ import {
 } from 'recharts';
 import { DataTable, type ColumnDef } from './DataTable';
 import { EmptyState, ErrorState, LoadingSkeleton, StatusLabel } from './StateViews';
+import { SourceRoiAnalyticsDashboard } from './SourceRoiAnalyticsDashboard';
 import { useAuth } from '../context/AuthContext';
 import { useRouter } from '../context/RouterContext';
 import { useRealtime } from '../context/RealtimeContext';
@@ -1286,61 +1287,9 @@ export const CandidateAcquisitionModule: React.FC<CandidateAcquisitionModuleProp
         </div>
       )}
 
-      {/* LIVE SOURCE PERFORMANCE ANALYTICS */}
+      {/* ADVANCED SOURCE CONVERSION & ROI ANALYTICS */}
       {section === 'analytics' && (
-        <div className="space-y-6">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            {[
-              { label: 'Referral Success Rate', value: `${analytics.kpis.referralSuccessRate}%`, icon: UserPlus },
-              { label: 'Submission Conversion', value: `${analytics.kpis.submissionConversionRate}%`, icon: Send },
-              { label: 'Interview → Selection', value: `${analytics.kpis.interviewToSelectionRatio}%`, icon: Layers },
-              { label: 'Avg Time to Hire', value: `${analytics.kpis.avgTimeToHireDays}d`, icon: ShieldCheck },
-            ].map((k) => {
-              const Icon = k.icon;
-              return (
-                <div key={k.label} className="glass-panel rounded-2xl p-5">
-                  <div className="flex items-center justify-between">
-                    <p className="text-xs text-[#526872] font-medium">{k.label}</p>
-                    <Icon className="w-4 h-4 text-[#0D6472]" />
-                  </div>
-                  <p className="font-mono text-2xl font-bold text-[#063B47] mt-2 tabular-nums">{k.value}</p>
-                </div>
-              );
-            })}
-          </div>
-
-          <div className="glass-panel rounded-2xl p-6 overflow-x-auto">
-            <h2 className="text-base font-semibold text-[#063B47] mb-4">Source-Wise Funnel Performance (Live Database)</h2>
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b border-[#DCE7EE] text-left text-xs font-semibold text-[#526872]">
-                  <th className="py-2 pr-4">Source</th>
-                  <th className="py-2 pr-3 text-right">Applications</th>
-                  <th className="py-2 pr-3 text-right">Screened</th>
-                  <th className="py-2 pr-3 text-right">Shortlisted</th>
-                  <th className="py-2 pr-3 text-right">Submissions</th>
-                  <th className="py-2 pr-3 text-right">Interviews</th>
-                  <th className="py-2 pr-3 text-right">Selected</th>
-                  <th className="py-2 text-right">Joined</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#E7F0F5]">
-                {analytics.sourceBreakdown.map((row) => (
-                  <tr key={row.source}>
-                    <td className="py-2.5 pr-4 font-semibold text-[#063B47]">{row.source}</td>
-                    <td className="py-2.5 pr-3 text-right font-mono tabular-nums">{row.applications}</td>
-                    <td className="py-2.5 pr-3 text-right font-mono tabular-nums">{row.screened}</td>
-                    <td className="py-2.5 pr-3 text-right font-mono tabular-nums">{row.shortlisted}</td>
-                    <td className="py-2.5 pr-3 text-right font-mono tabular-nums">{row.submissions}</td>
-                    <td className="py-2.5 pr-3 text-right font-mono tabular-nums">{row.interviews}</td>
-                    <td className="py-2.5 pr-3 text-right font-mono text-[#1D8F59] font-bold tabular-nums">{row.selected}</td>
-                    <td className="py-2.5 text-right font-mono text-[#0D6472] font-bold tabular-nums">{row.joined}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
+        <SourceRoiAnalyticsDashboard portal={portal} initialData={analytics} />
       )}
     </div>
   );

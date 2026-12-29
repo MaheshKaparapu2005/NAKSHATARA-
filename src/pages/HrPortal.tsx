@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Clock,
+  Cloud,
   Cpu,
   Download,
   FileSearch,
@@ -31,6 +32,8 @@ import {
   UserCheck,
   UserPlus,
   Users,
+  Video,
+  Globe2,
   Workflow as WorkflowIcon,
 } from 'lucide-react';
 import {
@@ -54,6 +57,7 @@ import { ScreeningWorkstation } from '../components/ScreeningWorkstation';
 import { HrAnalyticsDashboard } from '../components/HrAnalyticsDashboard';
 import { InterviewScheduler } from '../components/InterviewScheduler';
 import { HrMockReportsPanel } from '../components/HrMockReportsPanel';
+import { HrProctorMonitor } from '../components/HrProctorMonitor';
 import { FairnessAuditLab } from '../components/FairnessAuditLab';
 import { WorkflowBuilder } from '../components/WorkflowBuilder';
 import { LiveInterviewCopilot } from '../components/LiveInterviewCopilot';
@@ -63,6 +67,15 @@ import { OfferStudio } from '../components/OfferStudio';
 import { ClientRequirementsModule } from '../components/ClientRequirementsModule';
 import { BenchManagementModule } from '../components/BenchManagementModule';
 import { CandidateAcquisitionModule } from '../components/CandidateAcquisitionModule';
+import { GlobalEligibilityModule } from '../components/GlobalEligibilityModule';
+import { VendorManagementModule } from '../components/VendorManagementModule';
+import { WorkforceIntelligenceModule } from '../components/WorkforceIntelligenceModule';
+import { AgentOrchestrationCenter } from '../components/AgentOrchestrationCenter';
+import { HrInterviewIntelligenceCenter } from '../components/HrInterviewIntelligenceCenter';
+import { MultiInterviewerScorecardModule } from '../components/MultiInterviewerScorecardModule';
+import { StageSlaBanner } from '../components/StageSlaBanner';
+import { BulkCsvImportModal } from '../components/BulkCsvImportModal';
+import { syncCoreWorkspaceToCloud } from '../firebaseSync';
 import { useAuth } from '../context/AuthContext';
 import { useRouter } from '../context/RouterContext';
 import { useRealtime } from '../context/RealtimeContext';
@@ -84,25 +97,33 @@ import type {
 } from '../../shared/types.ts';
 
 const HR_NAV: NavItem[] = [
-  { label: 'Command Center', path: '/hr', icon: LayoutDashboard },
-  { label: 'Jobs & JD Agent', path: '/hr/jobs', icon: Briefcase },
-  { label: 'Candidates & Parsing', path: '/hr/candidates', icon: Users },
-  { label: 'Matching & Screening', path: '/hr/matching', icon: Scale },
-  { label: 'Pipeline (Kanban)', path: '/hr/pipeline', icon: GitBranch },
-  { label: 'Interviews', path: '/hr/interviews', icon: Calendar },
-  { label: 'Assessments', path: '/hr/assessments', icon: ClipboardCheck },
-  { label: 'Offers & Approvals', path: '/hr/offers', icon: ShieldCheck },
-  { label: 'Live Messages', path: '/hr/messages', icon: MessageSquare },
-  { label: 'Communications', path: '/hr/communications', icon: Mail },
-  { label: 'AI Agent Center', path: '/hr/agents', icon: Bot },
-  { label: 'Workflows', path: '/hr/workflows', icon: WorkflowIcon },
-  { label: 'Fairness & Bias Lab', path: '/hr/fairness', icon: ShieldCheck },
-  { label: 'Analytics & Reports', path: '/hr/analytics', icon: BarChart3 },
-  { label: 'HR Team', path: '/hr/team', icon: FileSearch },
+  { label: 'Command Center', path: '/hr', icon: LayoutDashboard, section: 'Workspace' },
+  { label: 'Jobs & JD Agent', path: '/hr/jobs', icon: Briefcase, section: 'Workspace' },
+  { label: 'Candidates & Parsing', path: '/hr/candidates', icon: Users, section: 'Workspace' },
+  { label: 'Matching & Screening', path: '/hr/matching', icon: Scale, section: 'Workspace' },
+  { label: 'Pipeline (Kanban)', path: '/hr/pipeline', icon: GitBranch, section: 'Workspace' },
+  { label: 'Interviews', path: '/hr/interviews', icon: Calendar, section: 'Interviews & AI' },
+  { label: 'Panel Scorecards', path: '/hr/scorecards', icon: Scale, section: 'Interviews & AI' },
+  { label: 'AI Interview Intelligence', path: '/hr/interview-intelligence', icon: Video, section: 'Interviews & AI' },
+  { label: 'Assessments', path: '/hr/assessments', icon: ClipboardCheck, section: 'Interviews & AI' },
+  {
+    label: 'AI Recruitment',
+    path: '/hr/ai-recruitment',
+    icon: Sparkles,
+    section: 'Interviews & AI',
+    children: [
+      { label: 'AI Requirement Matching', path: '/hr/ai-recruitment/matching', icon: Scale },
+      { label: 'Candidate Comparison', path: '/hr/ai-recruitment/compare', icon: GitBranch },
+      { label: 'Source Analytics', path: '/hr/ai-recruitment/analytics', icon: BarChart3 },
+    ],
+  },
+  { label: 'AI Agent Center', path: '/hr/agents', icon: Bot, section: 'Interviews & AI' },
+  { label: 'AI Orchestrator (16)', path: '/hr/orchestrator', icon: WorkflowIcon, section: 'Interviews & AI' },
   {
     label: 'Client Requirements',
     path: '/hr/clients',
     icon: Building2,
+    section: 'Staffing & Clients',
     children: [
       { label: 'Overview', path: '/hr/clients', icon: LayoutDashboard },
       { label: 'Client Accounts', path: '/hr/clients/accounts', icon: Building2 },
@@ -114,6 +135,7 @@ const HR_NAV: NavItem[] = [
     label: 'Bench Management',
     path: '/hr/bench',
     icon: Users,
+    section: 'Staffing & Clients',
     children: [
       { label: 'Overview', path: '/hr/bench', icon: LayoutDashboard },
       { label: 'Bench Employees', path: '/hr/bench/employees', icon: Users },
@@ -125,6 +147,7 @@ const HR_NAV: NavItem[] = [
     label: 'Candidate Management',
     path: '/hr/acquisition',
     icon: UserPlus,
+    section: 'Staffing & Clients',
     children: [
       { label: 'Candidate Overview', path: '/hr/acquisition', icon: LayoutDashboard },
       { label: 'All Candidates', path: '/hr/acquisition/candidates', icon: Users },
@@ -138,19 +161,10 @@ const HR_NAV: NavItem[] = [
     ],
   },
   {
-    label: 'AI Recruitment',
-    path: '/hr/ai-recruitment',
-    icon: Sparkles,
-    children: [
-      { label: 'AI Requirement Matching', path: '/hr/ai-recruitment/matching', icon: Scale },
-      { label: 'Candidate Comparison', path: '/hr/ai-recruitment/compare', icon: GitBranch },
-      { label: 'Source Analytics', path: '/hr/ai-recruitment/analytics', icon: BarChart3 },
-    ],
-  },
-  {
     label: 'Client Placement',
     path: '/hr/placement',
     icon: Send,
+    section: 'Staffing & Clients',
     children: [
       { label: 'Client Submissions', path: '/hr/placement/submissions', icon: Send },
       { label: 'Client Interviews', path: '/hr/placement/interviews', icon: Calendar },
@@ -158,6 +172,27 @@ const HR_NAV: NavItem[] = [
       { label: 'Employee Conversions', path: '/hr/placement/conversions', icon: UserCheck },
     ],
   },
+  { label: 'Vendor Management', path: '/hr/vendors', icon: Building2, section: 'Staffing & Clients' },
+  { label: 'Offers & Approvals', path: '/hr/offers', icon: ShieldCheck, section: 'Communications & Ops' },
+  { label: 'Live Messages', path: '/hr/messages', icon: MessageSquare, section: 'Communications & Ops' },
+  { label: 'Communications', path: '/hr/communications', icon: Mail, section: 'Communications & Ops' },
+  { label: 'Workflows', path: '/hr/workflows', icon: WorkflowIcon, section: 'Communications & Ops' },
+  { label: 'HR Team', path: '/hr/team', icon: FileSearch, section: 'Communications & Ops' },
+  {
+    label: 'Global Eligibility',
+    path: '/hr/eligibility',
+    icon: Globe2,
+    section: 'Governance & Insights',
+    children: [
+      { label: 'Visa & Work Auth', path: '/hr/eligibility', icon: ShieldCheck },
+      { label: 'DOB & Client Policies', path: '/hr/eligibility/policies', icon: Scale },
+      { label: 'AI Doc Extractor', path: '/hr/eligibility/extractor', icon: Sparkles },
+      { label: 'Access Audit Logs', path: '/hr/eligibility/audit', icon: FileSearch },
+    ],
+  },
+  { label: 'Fairness & Bias Lab', path: '/hr/fairness', icon: ShieldCheck, section: 'Governance & Insights' },
+  { label: 'Analytics & Reports', path: '/hr/analytics', icon: BarChart3, section: 'Governance & Insights' },
+  { label: 'Workforce Intelligence', path: '/hr/workforce', icon: TrendingUp, section: 'Governance & Insights' },
 ];
 
 const CHART_COLORS = ['#063B47', '#2BB673', '#2896E6', '#F0C43C', '#0D6472'];
@@ -198,10 +233,16 @@ export const HrPortal: React.FC = () => {
 
   // Local UI state
   const [globalSearch, setGlobalSearch] = useState('');
-  const [interviewTab, setInterviewTab] = useState<'schedule' | 'copilot' | 'mock_reports'>('schedule');
+  const [interviewTab, setInterviewTab] = useState<'schedule' | 'copilot' | 'mock_reports' | 'proctoring'>('schedule');
   const [commTab, setCommTab] = useState<'campaigns' | 'single'>('campaigns');
   const [searchFocused, setSearchFocused] = useState(false);
   const [dashRange, setDashRange] = useState<'3m' | '6m' | 'all'>('6m');
+  const [checklistDismissed, setChecklistDismissed] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return window.localStorage.getItem('nakshatara_hr_checklist_dismissed') === '1';
+  });
+  const [bulkCsvOpen, setBulkCsvOpen] = useState(false);
+  const [cloudSyncing, setCloudSyncing] = useState(false);
   const [pipelineView, setPipelineView] = useState<'kanban' | 'table'>('kanban');
   const [selectedAppId, setSelectedAppId] = useState<string>('');
   const [selectedResumeId, setSelectedResumeId] = useState<string>('');
@@ -628,6 +669,60 @@ export const HrPortal: React.FC = () => {
         <>
           {path === '/hr' && (
             <div className="space-y-6">
+              <StageSlaBanner compact onNudgeSent={loadAll} />
+              {!checklistDismissed && (() => {
+                const steps = [
+                  { id: 'jobs', label: 'Create an active job requisition', done: jobs.length > 0, target: '/hr/jobs' },
+                  { id: 'cands', label: 'Review parsed candidates & screening', done: candidates.length > 0, target: '/hr/candidates' },
+                  { id: 'interviews', label: 'Schedule an interview & share .ICS invite', done: interviews.length > 0, target: '/hr/interviews' },
+                  { id: 'intel', label: 'Configure scoring rubrics & review MP4s', done: false, target: '/hr/interview-intelligence' },
+                  { id: 'offers', label: 'Draft & release an offer letter PDF', done: offers.length > 0, target: '/hr/offers' },
+                ];
+                const doneCount = steps.filter((s) => s.done).length;
+                return (
+                  <div className="glass-panel rounded-2xl p-5 space-y-3 border border-[#DCE7EE]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="text-[11px] font-mono uppercase tracking-wider text-[#0D6472] font-bold">
+                          Guided Setup Checklist · {doneCount}/{steps.length} complete
+                        </p>
+                        <h2 className="text-sm font-bold text-[#063B47] mt-0.5">Launch your end-to-end hiring workspace</h2>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setChecklistDismissed(true);
+                          window.localStorage.setItem('nakshatara_hr_checklist_dismissed', '1');
+                        }}
+                        className="text-xs font-semibold text-[#526872] hover:text-[#063B47]"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+                      {steps.map((s) => (
+                        <button
+                          key={s.id}
+                          type="button"
+                          onClick={() => navigate(s.target)}
+                          className={`rounded-xl border px-3 py-2.5 text-left text-xs transition-colors flex items-start gap-2 ${
+                            s.done
+                              ? 'bg-[#E8F8F0] border-[#BCEAD2] text-[#146B41]'
+                              : 'bg-[#F3F8FB] border-[#DCE7EE] text-[#063B47] hover:border-[#0D6472]'
+                          }`}
+                        >
+                          <span className={`w-4 h-4 rounded-full shrink-0 mt-0.5 flex items-center justify-center text-[10px] font-bold ${
+                            s.done ? 'bg-[#2BB673] text-white' : 'border border-[#93AAB5] text-[#526872]'
+                          }`}>
+                            {s.done ? '✓' : '·'}
+                          </span>
+                          <span className="font-semibold leading-snug">{s.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
               {/* Primary KPI cards matching NISI executive dashboard blueprint */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 {[
@@ -1062,6 +1157,44 @@ export const HrPortal: React.FC = () => {
 
           {path === '/hr/candidates' && (
             <div className="space-y-6">
+              <div className="glass-panel rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-bold text-[#063B47]">Bulk Operations &amp; Cloud Sync</h2>
+                  <p className="text-xs text-[#526872]">Import CSV rosters with duplicate merging or sync jobs, candidates, and offers to Firestore.</p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setBulkCsvOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0D6472] hover:bg-[#063B47] text-white text-xs font-semibold"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" /> Bulk CSV Import
+                  </button>
+                  <button
+                    type="button"
+                    disabled={cloudSyncing}
+                    onClick={async () => {
+                      setCloudSyncing(true);
+                      try {
+                        const res = await syncCoreWorkspaceToCloud({ jobs, candidates, offers });
+                        notify(
+                          'Synced workspace summaries to Firestore',
+                          'success',
+                          `${res.jobs} jobs · ${res.candidates} candidates · ${res.offers} offers`
+                        );
+                      } catch (err) {
+                        notify('Cloud sync skipped', 'error', (err as Error).message);
+                      } finally {
+                        setCloudSyncing(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#DCE7EE] bg-[#F3F8FB] hover:bg-[#E7F3F8] text-[#063B47] text-xs font-semibold disabled:opacity-50"
+                  >
+                    <Cloud className="w-3.5 h-3.5 text-[#0D6472]" />
+                    {cloudSyncing ? 'Syncing…' : 'Sync to Firestore'}
+                  </button>
+                </div>
+              </div>
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                 <form
                   onSubmit={async (e) => {
@@ -1346,9 +1479,22 @@ export const HrPortal: React.FC = () => {
                 >
                   AI Mock Reports
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setInterviewTab('proctoring')}
+                  className={`px-4 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                    interviewTab === 'proctoring'
+                      ? 'bg-[#072D3C] text-white'
+                      : 'text-[#526872] hover:text-[#072D3C]'
+                  }`}
+                >
+                  ID &amp; Proctoring Monitor
+                </button>
               </div>
 
-              {interviewTab === 'mock_reports' ? (
+              {interviewTab === 'proctoring' ? (
+                <HrProctorMonitor />
+              ) : interviewTab === 'mock_reports' ? (
                 <HrMockReportsPanel />
               ) : interviewTab === 'copilot' ? (
                 <LiveInterviewCopilot
@@ -1442,13 +1588,36 @@ export const HrPortal: React.FC = () => {
                   body: JSON.stringify(payload),
                 });
               }}
-              onReleaseOffer={async (offerId) => {
+              onReleaseOffer={async (offerId, letterText) => {
                 try {
-                  await apiFetch(`/api/hr/offers/${offerId}/release`, { method: 'POST' });
+                  await apiFetch(`/api/hr/offers/${offerId}/release`, {
+                    method: 'POST',
+                    body: JSON.stringify(letterText ? { letterText } : {}),
+                  });
                   notify('Offer released to candidate', 'success');
                   loadAll();
                 } catch (err) {
                   notify('Release failed', 'error', (err as Error).message);
+                }
+              }}
+              onDownloadPdf={async (offerId, candidateName) => {
+                try {
+                  const res = await fetch(`/api/hr/offers/${encodeURIComponent(offerId)}/pdf`, {
+                    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+                  });
+                  if (!res.ok) throw new Error('Unable to generate PDF offer letter.');
+                  const blob = await res.blob();
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = `nakshatara-offer-${candidateName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.pdf`;
+                  document.body.appendChild(a);
+                  a.click();
+                  a.remove();
+                  setTimeout(() => URL.revokeObjectURL(url), 1000);
+                  notify('Offer PDF downloaded', 'success');
+                } catch (err) {
+                  notify('PDF download failed', 'error', (err as Error).message);
                 }
               }}
               onDecideApproval={async (approvalId, status) => {
@@ -1655,8 +1824,23 @@ export const HrPortal: React.FC = () => {
           {path === '/hr/placement/interviews' && <CandidateAcquisitionModule portal="hr" section="interviews" />}
           {path === '/hr/placement/onboarding' && <CandidateAcquisitionModule portal="hr" section="onboarding" />}
           {path === '/hr/placement/conversions' && <CandidateAcquisitionModule portal="hr" section="conversions" />}
+
+          {path === '/hr/eligibility' && <GlobalEligibilityModule initialTab="visa" />}
+          {path === '/hr/eligibility/policies' && <GlobalEligibilityModule initialTab="policies" />}
+          {path === '/hr/eligibility/extractor' && <GlobalEligibilityModule initialTab="extractor" />}
+          {path === '/hr/eligibility/audit' && <GlobalEligibilityModule initialTab="audit" />}
+          {path === '/hr/interview-intelligence' && <HrInterviewIntelligenceCenter />}
+          {path === '/hr/scorecards' && <MultiInterviewerScorecardModule />}
+          {path === '/hr/vendors' && <VendorManagementModule />}
+          {path === '/hr/workforce' && <WorkforceIntelligenceModule />}
+          {path === '/hr/orchestrator' && <AgentOrchestrationCenter />}
         </>
       )}
+      <BulkCsvImportModal
+        open={bulkCsvOpen}
+        onClose={() => setBulkCsvOpen(false)}
+        onCommitted={loadAll}
+      />
     </PortalShell>
   );
 };

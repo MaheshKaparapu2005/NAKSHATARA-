@@ -20,6 +20,8 @@ import {
 } from 'lucide-react';
 import { NakshataraLogo } from '../components/NakshataraLogo';
 import { HeroIllustration } from '../components/HeroIllustration';
+import { ThemeToggle } from '../components/ThemeToggle';
+import { useTheme } from '../context/ThemeContext';
 import { useRouter } from '../context/RouterContext';
 import { useToast } from '../components/ToastProvider';
 
@@ -63,6 +65,7 @@ const DEMO_WORKFLOW_STEPS = [
 
 export const PublicSite: React.FC = () => {
   const { path, navigate } = useRouter();
+  const { resolvedTheme } = useTheme();
   const { notify } = useToast();
   const [mobileMenu, setMobileMenu] = useState(false);
   const [activeDemoStep, setActiveDemoStep] = useState(DEMO_WORKFLOW_STEPS[0].id);
@@ -97,7 +100,7 @@ export const PublicSite: React.FC = () => {
       <header className="sticky top-0 z-40 border-b border-[#DCE7EE] bg-white/95 backdrop-blur-md">
         <div className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-8">
           <button type="button" onClick={() => navigate('/')} className="whitespace-nowrap shrink-0">
-            <NakshataraLogo size={28} variant="light" />
+            <NakshataraLogo size={28} variant={resolvedTheme === 'dark' ? 'dark' : 'light'} />
           </button>
 
           <nav aria-label="Primary" className="hidden md:flex items-center gap-6 text-sm font-medium text-[#526872]">
@@ -115,7 +118,8 @@ export const PublicSite: React.FC = () => {
             ))}
           </nav>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
+            <ThemeToggle variant="labeled" />
             <button
               type="button"
               onClick={() => navigate('/login')}

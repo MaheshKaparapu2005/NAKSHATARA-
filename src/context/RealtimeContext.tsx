@@ -22,10 +22,12 @@ interface RealtimeContextValue {
   unreadCount: number;
   activities: RealtimeActivityItem[];
   pipelineRevision: number;
+  proctorRevision: number;
   markAllNotificationsRead: () => Promise<void>;
   markNotificationRead: (id: string) => Promise<void>;
   subscribeMessage: (cb: (msg: DirectMessage) => void) => () => void;
   subscribeTyping: (cb: (ev: TypingPayload) => void) => () => void;
+  subscribeProctorWarning: (cb: (ev: { sessionId: string; warning: { id: string; senderName: string; message: string; createdAt: string } }) => void) => () => void;
 }
 
 const RealtimeContext = createContext<RealtimeContextValue | null>(null);
@@ -39,10 +41,14 @@ export const RealtimeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [activities, setActivities] = useState<RealtimeActivityItem[]>([]);
   const [pipelineRevision, setPipelineRevision] = useState(0);
+  const [proctorRevision, setProctorRevision] = useState(0);
 
   const connectionIdRef = useRef<string | null>(null);
   const msgListenersRef = useRef(new Set<(msg: DirectMessage) => void>());
   const typingListenersRef = useRef(new Set<(ev: TypingPayload) => void>());
+  const proctorWarningListenersRef = useRef(
+    new Set<(ev: { sessionId: string; warning: { id: string; senderName: string; message: string; createdAt: string } }) => void>()
+  );
   const pathRef = useRef(path);
   pathRef.current = path;
 
@@ -159,6 +165,29 @@ export const RealtimeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
     });
 
+    es.addEventListener('proctor:update', () => {
+      setProctorRevision((r) => r + 1);
+    });
+
+    es.addEventListener('proctor:violation', () => {
+      setProctorRevision((r) => r + 1);
+    });
+
+    es.addEventListener('proctor:warning', (event) => {
+      try {
+        const data = JSON.parse((event as MessageEvent).data) as {
+          sessionId: string;
+          warning: { id: string; senderName: string; message: string; createdAt: string };
+        };
+        if (!data?.warning) return;
+        for (const cb of proctorWarningListenersRef.current) {
+          cb(data);
+        }
+      } catch {
+        // ignore
+      }
+    });
+
     return () => {
       es.close();
       connectionIdRef.current = null;
@@ -214,6 +243,16 @@ export const RealtimeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     };
   }, []);
 
+  const subscribeProctorWarning = useCallback(
+    (cb: (ev: { sessionId: string; warning: { id: string; senderName: string; message: string; createdAt: string } }) => void) => {
+      proctorWarningListenersRef.current.add(cb);
+      return () => {
+        proctorWarningListenersRef.current.delete(cb);
+      };
+    },
+    []
+  );
+
   const unreadCount = notifications.filter((n) => !n.read).length;
 
   return (
@@ -224,10 +263,12 @@ export const RealtimeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         unreadCount,
         activities,
         pipelineRevision,
+        proctorRevision,
         markAllNotificationsRead,
         markNotificationRead,
         subscribeMessage,
         subscribeTyping,
+        subscribeProctorWarning,
       }}
     >
       {children}

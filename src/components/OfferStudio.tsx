@@ -1,17 +1,23 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Award,
   CheckCircle2,
   Copy,
+  Download,
+  FileSignature,
   FileText,
   Printer,
+  Scale,
   Send,
   Sparkles,
   X,
 } from 'lucide-react';
 import { StatusLabel } from './StateViews';
 import { useToast } from './ToastProvider';
-import type { Application, Approval, Offer } from '../../shared/types.ts';
+import { useAuth } from '../context/AuthContext';
+import { useRouter } from '../context/RouterContext';
+import { PostHireOnboardingHub } from './PostHireOnboardingHub';
+import type { Application, Approval, Offer, OfferScorecardLink } from '../../shared/types.ts';
 
 interface OfferStudioProps {
   applications: Application[];
@@ -35,7 +41,8 @@ interface OfferStudioProps {
     equityGrant?: string;
     joiningDate: string;
   }) => Promise<{ letter: string; source: string }>;
-  onReleaseOffer: (offerId: string) => Promise<void>;
+  onReleaseOffer: (offerId: string, letterText?: string) => Promise<void>;
+  onDownloadPdf?: (offerId: string, candidateName: string) => Promise<void>;
   onDecideApproval: (approvalId: string, status: 'approved' | 'rejected') => Promise<void>;
 }
 
@@ -46,9 +53,12 @@ export const OfferStudio: React.FC<OfferStudioProps> = ({
   onCreateOffer,
   onDraftLetter,
   onReleaseOffer,
+  onDownloadPdf,
   onDecideApproval,
 }) => {
   const { notify } = useToast();
+  const { apiFetch } = useAuth();
+  const { navigate } = useRouter();
   const [selectedAppId, setSelectedAppId] = useState(applications[0]?.id || '');
   const [annualCompensation, setAnnualCompensation] = useState(2200000);
   const [bonusPercent, setBonusPercent] = useState(12);
@@ -60,9 +70,38 @@ export const OfferStudio: React.FC<OfferStudioProps> = ({
   const [drafting, setDrafting] = useState(false);
   const [letterDraft, setLetterDraft] = useState('');
   const [letterSource, setLetterSource] = useState('');
+  const [previewOfferId, setPreviewOfferId] = useState<string | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [scoreLinks, setScoreLinks] = useState<Record<string, OfferScorecardLink>>({});
+  const [compSuggestions, setCompSuggestions] = useState<
+    Record<string, { suggestedAmount: number; tier: string; percentile: number }>
+  >({});
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const res = await apiFetch<{
+          links: OfferScorecardLink[];
+          suggestions: Record<string, { suggestedAmount: number; tier: string; percentile: number }>;
+        }>('/api/hr/offers/scorecard-links');
+        if (!active) return;
+        const map: Record<string, OfferScorecardLink> = {};
+        for (const l of res.links || []) map[l.applicationId] = l;
+        setScoreLinks(map);
+        setCompSuggestions(res.suggestions || {});
+      } catch {
+        // Non-blocking enrichment
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [apiFetch]);
 
   const selectedApp = applications.find((a) => a.id === selectedAppId) || applications[0];
+  const selectedScore = selectedApp ? scoreLinks[selectedApp.id] : undefined;
+  const selectedSuggestion = selectedApp ? compSuggestions[selectedApp.id] : undefined;
 
   const compBreakdown = useMemo(() => {
     const fixedBase = Math.round(annualCompensation * 0.72);
@@ -92,6 +131,7 @@ export const OfferStudio: React.FC<OfferStudioProps> = ({
   };
 
   const handleGenerateLetter = async (target?: {
+    offerId?: string;
     candidateName: string;
     jobTitle: string;
     department: string;
@@ -100,7 +140,15 @@ export const OfferStudio: React.FC<OfferStudioProps> = ({
     bonusPercent: number;
     equityGrant?: string;
     joiningDate: string;
+    existingLetter?: string;
   }) => {
+    setPreviewOfferId(target?.offerId || null);
+    if (target?.existingLetter) {
+      setLetterDraft(target.existingLetter);
+      setLetterSource('saved');
+      setPreviewOpen(true);
+      return;
+    }
     const payload = target || (selectedApp && {
       candidateName: selectedApp.candidateName,
       jobTitle: selectedApp.jobTitle,
@@ -188,11 +236,14 @@ export const OfferStudio: React.FC<OfferStudioProps> = ({
                 onChange={(e) => setSelectedAppId(e.target.value)}
                 className="w-full rounded-xl bg-[#F4F8FA] border border-[#DCE7EE] px-3 py-2.5 text-sm text-[#072D3C]"
               >
-                {applications.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.candidateName} — {a.jobTitle} ({a.stage.replace('_', ' ')})
-                  </option>
-                ))}
+                {applications.map((a) => {
+                  const sc = scoreLinks[a.id];
+                  return (
+                    <option key={a.id} value={a.id}>
+                      {a.candidateName} — {a.jobTitle} ({a.stage.replace('_', ' ')}){sc ? ` · Panel ${sc.weightedScore}/100` : ''}
+                    </option>
+                  );
+                })}
               </select>
             </div>
             <div>
@@ -293,6 +344,40 @@ export const OfferStudio: React.FC<OfferStudioProps> = ({
               </div>
             ))}
           </div>
+          {selectedScore && (
+            <div className="rounded-xl border border-[#CFE3EA] dark:border-[#244454] bg-[#E7F3F8] dark:bg-[#122630] p-3 space-y-1.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-bold text-[#063B47] dark:text-[#E6F0F4]">
+                  <Scale className="w-3.5 h-3.5 text-[#0D6472] dark:text-[#66C7DC]" />
+                  Panel Scorecard: {selectedScore.weightedScore}/100
+                </span>
+                <button
+                  type="button"
+                  onClick={() => navigate('/hr/scorecards')}
+                  className="text-[11px] font-bold text-[#0D6472] dark:text-[#66C7DC] hover:underline"
+                >
+                  Open Panel
+                </button>
+              </div>
+              <p className="text-[11px] text-[#526872]">
+                Consensus: <strong className="uppercase">{selectedScore.consensus.replace(/_/g, ' ')}</strong> ({selectedScore.totalVotes} vote(s) · {selectedScore.overallAverage}/5)
+              </p>
+              {selectedSuggestion && (
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <span className="text-[11px] text-[#063B47] dark:text-[#C5DBE4]">
+                    Advisory band: <strong>{selectedSuggestion.tier}</strong> (₹{selectedSuggestion.suggestedAmount.toLocaleString('en-IN')})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setAnnualCompensation(selectedSuggestion.suggestedAmount)}
+                    className="px-2 py-0.5 rounded bg-[#0D6472] text-white text-[10px] font-bold hover:bg-[#063B47]"
+                  >
+                    Apply
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
           {equityGrant && (
             <p className="text-xs text-[#0C232B] pt-2 border-t border-[#E7F0F5]">
               <strong className="text-[#072D3C]">Equity:</strong> {equityGrant}
@@ -358,24 +443,42 @@ export const OfferStudio: React.FC<OfferStudioProps> = ({
                 <td className="py-3">
                   <p className="font-bold text-[#072D3C]">{o.candidateName}</p>
                   <p className="text-[11px] text-[#526872]">{o.jobTitle}</p>
+                  {scoreLinks[o.applicationId] && (
+                    <span className="inline-flex items-center gap-1 mt-1 px-1.5 py-0.5 rounded bg-[#E7F3F8] dark:bg-[#133240] text-[10px] font-mono font-bold text-[#0D6472] dark:text-[#7FD1E3]">
+                      <Scale className="w-2.5 h-2.5" /> Panel {scoreLinks[o.applicationId].weightedScore}/100
+                    </span>
+                  )}
                 </td>
                 <td className="py-3 text-[#526872]">{o.location}</td>
                 <td className="py-3 text-right font-mono font-bold text-[#072D3C]">
                   ₹{o.annualCompensation.toLocaleString('en-IN')}
                 </td>
                 <td className="py-3 text-right font-mono text-[#526872]">{o.joiningDate}</td>
-                <td className="py-3">
+                <td className="py-3 space-y-1">
                   <StatusLabel
                     status={o.status}
                     tone={o.status === 'released' || o.status === 'accepted' ? 'success' : o.status === 'declined' ? 'error' : 'warning'}
                   />
+                  {o.status === 'accepted' && o.signedByName && (
+                    <p className="text-[10px] font-mono text-[#1D8F59] flex items-center gap-1">
+                      <FileSignature className="w-3 h-3 shrink-0" />
+                      E-signed by {o.signedByName}
+                      {o.signatureHash ? ` · ${o.signatureHash.slice(0, 8)}` : ''}
+                    </p>
+                  )}
+                  {o.status === 'declined' && o.declinedReason && (
+                    <p className="text-[10px] text-[#C62427] max-w-[180px] truncate" title={o.declinedReason}>
+                      {o.declinedReason}
+                    </p>
+                  )}
                 </td>
                 <td className="py-3 text-right">
-                  <div className="inline-flex items-center gap-2">
+                  <div className="inline-flex flex-wrap items-center justify-end gap-2">
                     <button
                       type="button"
                       onClick={() =>
                         handleGenerateLetter({
+                          offerId: o.id,
                           candidateName: o.candidateName,
                           jobTitle: o.jobTitle,
                           department: o.department,
@@ -384,16 +487,26 @@ export const OfferStudio: React.FC<OfferStudioProps> = ({
                           bonusPercent: o.bonusPercent,
                           equityGrant: o.equityGrant,
                           joiningDate: o.joiningDate,
+                          existingLetter: o.letterText,
                         })
                       }
                       className="px-2.5 py-1 rounded-lg border border-[#DCE7EE] bg-white text-[11px] font-semibold text-[#072D3C] hover:border-[#0095D9]"
                     >
                       Preview Letter
                     </button>
+                    {onDownloadPdf && (
+                      <button
+                        type="button"
+                        onClick={() => void onDownloadPdf(o.id, o.candidateName)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#DCE7EE] bg-white text-[11px] font-semibold text-[#0D6472] hover:border-[#0D6472]"
+                      >
+                        <Download className="w-3 h-3" /> PDF
+                      </button>
+                    )}
                     {o.status !== 'released' && o.status !== 'accepted' && (
                       <button
                         type="button"
-                        onClick={() => onReleaseOffer(o.id)}
+                        onClick={() => onReleaseOffer(o.id, o.letterText)}
                         className="px-2.5 py-1 rounded-lg bg-[#072D3C] hover:bg-[#0D4A5E] text-white text-[11px] font-semibold"
                       >
                         Release Offer
@@ -406,6 +519,9 @@ export const OfferStudio: React.FC<OfferStudioProps> = ({
           </tbody>
         </table>
       </div>
+
+      {/* Post-Hire Onboarding Checklists & Bench Transition */}
+      <PostHireOnboardingHub />
 
       {/* Printable Offer Letter Preview Modal */}
       {previewOpen && (
@@ -450,12 +566,38 @@ export const OfferStudio: React.FC<OfferStudioProps> = ({
               >
                 <Copy className="w-3.5 h-3.5" /> Copy Text
               </button>
+              {previewOfferId && onDownloadPdf && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = offers.find((o) => o.id === previewOfferId);
+                    void onDownloadPdf(previewOfferId, target?.candidateName || 'candidate');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold border border-[#0D6472] text-[#0D6472] hover:bg-[#E7F3F8]"
+                >
+                  <Download className="w-3.5 h-3.5" /> Download PDF
+                </button>
+              )}
+              {previewOfferId &&
+                offers.find((o) => o.id === previewOfferId)?.status !== 'released' &&
+                offers.find((o) => o.id === previewOfferId)?.status !== 'accepted' && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await onReleaseOffer(previewOfferId, letterDraft);
+                      setPreviewOpen(false);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#2BB673] hover:bg-[#239C62] text-white"
+                  >
+                    <Send className="w-3.5 h-3.5" /> Save &amp; Release Offer
+                  </button>
+                )}
               <button
                 type="button"
                 onClick={() => window.print()}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#072D3C] hover:bg-[#0D4A5E] text-white"
               >
-                <Printer className="w-3.5 h-3.5" /> Print / Save PDF
+                <Printer className="w-3.5 h-3.5" /> Print
               </button>
             </footer>
           </div>

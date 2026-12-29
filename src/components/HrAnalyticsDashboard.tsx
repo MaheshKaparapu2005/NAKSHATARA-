@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Clock,
   Download,
+  FileText,
   Filter,
   TrendingUp,
   UserCheck,
@@ -25,6 +26,8 @@ import {
 } from 'recharts';
 import { D3AnalyticsCharts } from './D3AnalyticsCharts';
 import { useAuth } from '../context/AuthContext';
+import { useTheme } from '../context/ThemeContext';
+import { useToast } from './ToastProvider';
 import type {
   Application,
   Candidate,
@@ -59,10 +62,50 @@ export const HrAnalyticsDashboard: React.FC<HrAnalyticsDashboardProps> = ({
   onExportCsv,
   onOpenInterviews,
 }) => {
-  const { apiFetch } = useAuth();
+  const { apiFetch, token } = useAuth();
+  const { resolvedTheme } = useTheme();
+  const { notify } = useToast();
+  const isDark = resolvedTheme === 'dark';
   const [range, setRange] = useState<'3m' | '6m' | 'all'>('6m');
   const [deptFilter, setDeptFilter] = useState('all');
   const [mockReports, setMockReports] = useState<MockInterviewSession[]>([]);
+  const [exportingDigest, setExportingDigest] = useState(false);
+
+  const gridStroke = isDark ? '#213C49' : '#E7F0F5';
+  const axisStroke = isDark ? '#A4BDC8' : '#526872';
+  const primaryAxisStroke = isDark ? '#E6F0F4' : '#072D3C';
+  const primaryBarColor = isDark ? '#2BB673' : '#072D3C';
+  const tooltipStyle = {
+    backgroundColor: isDark ? '#0E1F27' : '#FFFFFF',
+    border: isDark ? '1px solid #244454' : '1px solid #DCE7EE',
+    borderRadius: 10,
+    color: isDark ? '#E6F0F4' : '#072D3C',
+  };
+
+  const downloadExecutiveDigest = async (format: 'pdf' | 'csv') => {
+    setExportingDigest(true);
+    try {
+      const endpoint = format === 'pdf' ? '/api/hr/reports/executive-digest.pdf' : '/api/hr/reports/executive-digest.csv';
+      const res = await fetch(endpoint, {
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      if (!res.ok) throw new Error(`Unable to export executive digest (${format.toUpperCase()}).`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `nakshatara-executive-weekly-digest.${format}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      notify(`Executive weekly digest (${format.toUpperCase()}) downloaded`, 'success');
+    } catch (err) {
+      notify('Export failed', 'error', (err as Error).message);
+    } finally {
+      setExportingDigest(false);
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -309,10 +352,26 @@ export const HrAnalyticsDashboard: React.FC<HrAnalyticsDashboardProps> = ({
           </button>
           <button
             type="button"
+            disabled={exportingDigest}
+            onClick={() => void downloadExecutiveDigest('pdf')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#1D8F59] hover:bg-[#146B41] text-white disabled:opacity-50"
+          >
+            <FileText className="w-3.5 h-3.5" /> Weekly Digest PDF
+          </button>
+          <button
+            type="button"
+            disabled={exportingDigest}
+            onClick={() => void downloadExecutiveDigest('csv')}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold border border-[#DCE7EE] bg-white hover:bg-[#E7F3F8] text-[#072D3C] disabled:opacity-50"
+          >
+            <Download className="w-3.5 h-3.5 text-[#0D6472]" /> Digest CSV
+          </button>
+          <button
+            type="button"
             onClick={onExportCsv}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-[#072D3C] hover:bg-[#0D4A5E] text-white"
           >
-            <Download className="w-3.5 h-3.5" /> Export CSV Report
+            <Download className="w-3.5 h-3.5" /> Pipeline CSV
           </button>
         </div>
       </div>
@@ -409,16 +468,11 @@ export const HrAnalyticsDashboard: React.FC<HrAnalyticsDashboardProps> = ({
           <div className="h-64">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={passRateData} layout="vertical" margin={{ left: 10, right: 20 }}>
-                <CartesianGrid stroke="#E7F0F5" horizontal={false} />
-                <XAxis type="number" domain={[0, 100]} unit="%" stroke="#526872" fontSize={11} />
-                <YAxis type="category" dataKey="stage" width={145} stroke="#072D3C" fontSize={11} />
+                <CartesianGrid stroke={gridStroke} horizontal={false} />
+                <XAxis type="number" domain={[0, 100]} unit="%" stroke={axisStroke} fontSize={11} />
+                <YAxis type="category" dataKey="stage" width={145} stroke={primaryAxisStroke} fontSize={11} />
                 <Tooltip
-                  contentStyle={{
-                    backgroundColor: '#FFFFFF',
-                    border: '1px solid #DCE7EE',
-                    borderRadius: 10,
-                    color: '#072D3C',
-                  }}
+                  contentStyle={tooltipStyle}
                   formatter={(value: unknown, _name: unknown, props: { payload?: { passed?: number; total?: number } }) => [
                     `${value}% (${props.payload?.passed ?? 0}/${props.payload?.total ?? 0})`,
                     'Pass Rate',
@@ -445,18 +499,11 @@ export const HrAnalyticsDashboard: React.FC<HrAnalyticsDashboardProps> = ({
           <div className="h-60">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={trendSeries}>
-                <CartesianGrid stroke="#E7F0F5" vertical={false} />
-                <XAxis dataKey="month" stroke="#526872" fontSize={12} tickLine={false} axisLine={false} />
-                <YAxis stroke="#526872" fontSize={12} tickLine={false} axisLine={false} />
-                <Tooltip
-                  contentStyle={{
-                    backgroundColor: '#FFFFFF',
-                    border: '1px solid #DCE7EE',
-                    borderRadius: 10,
-                    color: '#072D3C',
-                  }}
-                />
-                <Bar dataKey="applicants" fill="#072D3C" radius={[4, 4, 0, 0]} name="Applicants" />
+                <CartesianGrid stroke={gridStroke} vertical={false} />
+                <XAxis dataKey="month" stroke={axisStroke} fontSize={12} tickLine={false} axisLine={false} />
+                <YAxis stroke={axisStroke} fontSize={12} tickLine={false} axisLine={false} />
+                <Tooltip contentStyle={tooltipStyle} />
+                <Bar dataKey="applicants" fill={primaryBarColor} radius={[4, 4, 0, 0]} name="Applicants" />
                 <Bar dataKey="screened" fill="#0095D9" radius={[4, 4, 0, 0]} name="Screened" />
                 <Bar dataKey="hired" fill="#39B54A" radius={[4, 4, 0, 0]} name="Hired" />
               </BarChart>
@@ -486,14 +533,7 @@ export const HrAnalyticsDashboard: React.FC<HrAnalyticsDashboardProps> = ({
                       <Cell key={idx} fill={CHART_COLORS[idx % CHART_COLORS.length]} />
                     ))}
                   </Pie>
-                  <Tooltip
-                    contentStyle={{
-                      backgroundColor: '#FFFFFF',
-                      border: '1px solid #DCE7EE',
-                      borderRadius: 10,
-                      color: '#072D3C',
-                    }}
-                  />
+                  <Tooltip contentStyle={tooltipStyle} />
                 </PieChart>
               </ResponsiveContainer>
             </div>

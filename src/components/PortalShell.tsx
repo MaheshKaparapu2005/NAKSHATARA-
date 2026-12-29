@@ -1,16 +1,19 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Activity, Bell, CheckCheck, ChevronDown, ChevronRight, Command, LogOut, Menu, Search, Users, X } from 'lucide-react';
+import { Activity, Bell, CheckCheck, ChevronDown, ChevronRight, Command, LogOut, Menu, Moon, Plus, Search, Sun, Users, X } from 'lucide-react';
 import { NakshataraLogo } from './NakshataraLogo';
 import { CommandPalette, type PaletteItem } from './CommandPalette';
+import { ThemeToggle } from './ThemeToggle';
 import { useAuth } from '../context/AuthContext';
 import { useRouter } from '../context/RouterContext';
 import { useRealtime } from '../context/RealtimeContext';
+import { useTheme } from '../context/ThemeContext';
 import type { PortalType } from '../../shared/types.ts';
 
 export interface NavItem {
   label: string;
   path: string;
   icon: React.ComponentType<{ className?: string }>;
+  section?: string;
   children?: NavItem[];
 }
 
@@ -35,12 +38,14 @@ export const PortalShell: React.FC<PortalShellProps> = ({
 }) => {
   const { user, clearSession } = useAuth();
   const { path, navigate } = useRouter();
+  const { resolvedTheme, toggleTheme } = useTheme();
   const { presence, notifications, unreadCount, activities, markAllNotificationsRead, markNotificationRead } = useRealtime();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [presenceOpen, setPresenceOpen] = useState(false);
   const [activityOpen, setActivityOpen] = useState(false);
+  const [quickCreateOpen, setQuickCreateOpen] = useState(false);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
@@ -74,7 +79,7 @@ export const PortalShell: React.FC<PortalShellProps> = ({
       navEntries.push({
         id: `nav-${item.path}`,
         label: item.label,
-        group: `${portalTitle} Navigation`,
+        group: item.section ? `${item.section}` : `${portalTitle} Navigation`,
         subtitle: item.path,
         icon: item.icon,
         onSelect: () => navigate(item.path),
@@ -84,7 +89,7 @@ export const PortalShell: React.FC<PortalShellProps> = ({
           navEntries.push({
             id: `nav-${child.path}`,
             label: `${item.label} / ${child.label}`,
-            group: `${portalTitle} Navigation`,
+            group: item.section ? `${item.section}` : `${portalTitle} Navigation`,
             subtitle: child.path,
             icon: child.icon,
             onSelect: () => navigate(child.path),
@@ -92,6 +97,14 @@ export const PortalShell: React.FC<PortalShellProps> = ({
         }
       }
     }
+    navEntries.push({
+      id: 'action-theme-toggle',
+      label: resolvedTheme === 'dark' ? 'Switch to Light Theme' : 'Switch to Dark Theme',
+      group: 'Session Actions',
+      subtitle: 'Toggle appearance immediately across all portals',
+      icon: resolvedTheme === 'dark' ? Sun : Moon,
+      onSelect: toggleTheme,
+    });
     navEntries.push({
       id: 'action-signout',
       label: 'Sign Out',
@@ -101,7 +114,35 @@ export const PortalShell: React.FC<PortalShellProps> = ({
       onSelect: handleLogout,
     });
     return navEntries;
-  }, [navItems, portalTitle, navigate]);
+  }, [navItems, portalTitle, navigate, resolvedTheme, toggleTheme]);
+
+  const quickCreateItems = useMemo(() => {
+    if (portal === 'hr') {
+      return [
+        { label: 'New Job Requisition', subtitle: 'Open Jobs & JD Agent', path: '/hr/jobs' },
+        { label: 'Add / Bulk Import Candidates', subtitle: 'CSV import with duplicate merge', path: '/hr/candidates' },
+        { label: 'Panel Scorecards & Votes', subtitle: 'Independent ratings & weighted scores', path: '/hr/scorecards' },
+        { label: 'Schedule Interview', subtitle: 'Sessions & .ICS invites', path: '/hr/interviews' },
+        { label: 'Draft Offer Letter PDF', subtitle: 'Offer Studio & e-signature', path: '/hr/offers' },
+        { label: 'Executive Funnel Digest', subtitle: 'Weekly PDF & CSV export', path: '/hr/analytics' },
+      ];
+    }
+    if (portal === 'admin') {
+      return [
+        { label: 'Provision HR Account', subtitle: 'Role-scoped workspace invite', path: '/admin/hr-accounts' },
+        { label: 'Panel Scorecards & Votes', subtitle: 'Independent ratings & weighted scores', path: '/admin/scorecards' },
+        { label: 'Review Interview Intelligence', subtitle: 'Recordings & HR packets', path: '/admin/interview-intelligence' },
+        { label: 'View Platform Analytics', subtitle: 'Org-wide hiring telemetry', path: '/admin/analytics' },
+        { label: 'AI Agent Orchestrator', subtitle: 'Monitor automated workflows', path: '/admin/orchestrator' },
+      ];
+    }
+    return [
+      { label: 'Discover Open Jobs', subtitle: 'Browse & apply instantly', path: '/candidate/jobs' },
+      { label: 'Resume Tailor & ATS Coach', subtitle: 'Check role keyword match', path: '/candidate/profile' },
+      { label: 'Start Recorded AI Interview', subtitle: 'Warm-up, mic check & code pad', path: '/candidate/recorded-interview' },
+      { label: 'Track Application Timeline', subtitle: 'Live stage history updates', path: '/candidate/applications' },
+    ];
+  }, [portal]);
 
   // Deep Petrol Teal sidebar matching Panel 3 of the NISI reference image
   const sidebarContent = (
@@ -115,39 +156,64 @@ export const PortalShell: React.FC<PortalShellProps> = ({
           <NakshataraLogo size={26} variant="dark" showSubline />
         </button>
         <p className="text-xs font-semibold text-[#F0C43C] mt-3">{portalTitle}</p>
+        <button
+          type="button"
+          onClick={() => {
+            setPaletteOpen(true);
+            setMobileOpen(false);
+          }}
+          className="mt-3 w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-white/10 hover:bg-white/16 border border-white/15 text-xs text-white/80 transition-colors"
+        >
+          <span className="inline-flex items-center gap-2 truncate">
+            <Search className="w-3.5 h-3.5 text-[#F0C43C] shrink-0" />
+            <span className="truncate">Search modules…</span>
+          </span>
+          <kbd className="text-[10px] font-mono bg-black/20 px-1.5 py-0.5 rounded text-white/75 shrink-0">⌘K</kbd>
+        </button>
       </div>
 
-      <nav aria-label={`${portalTitle} navigation`} className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
-        {navItems.map((item) => {
+      <nav aria-label={`${portalTitle} navigation`} className="flex-1 overflow-y-auto px-3 py-3 space-y-1">
+        {navItems.map((item, idx) => {
+          const prevSection = idx > 0 ? navItems[idx - 1].section : undefined;
+          const showSectionHeader = Boolean(item.section && item.section !== prevSection);
           const Icon = item.icon;
           const hasChildren = Boolean(item.children && item.children.length > 0);
           const childActive = Boolean(item.children?.some((c) => path === c.path));
           const active = path === item.path;
           const isExpanded = Boolean(expandedGroups[item.path] || childActive || active);
+          const sectionHeader = showSectionHeader ? (
+            <p className="px-3 pt-3 pb-1 text-[10px] font-bold uppercase tracking-widest text-[#8FD4DE]/80">
+              {item.section}
+            </p>
+          ) : null;
 
           if (!hasChildren) {
             return (
-              <button
-                key={item.path}
-                type="button"
-                onClick={() => {
-                  navigate(item.path);
-                  setMobileOpen(false);
-                }}
-                className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
-                  active
-                    ? 'bg-[#0D6472] text-white shadow-sm'
-                    : 'text-white/75 hover:text-white hover:bg-white/10'
-                }`}
-              >
-                <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-[#F0C43C]' : 'text-white/70'}`} />
-                <span className="truncate">{item.label}</span>
-              </button>
+              <React.Fragment key={item.path}>
+                {sectionHeader}
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigate(item.path);
+                    setMobileOpen(false);
+                  }}
+                  className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
+                    active
+                      ? 'bg-[#0D6472] text-white shadow-sm'
+                      : 'text-white/75 hover:text-white hover:bg-white/10'
+                  }`}
+                >
+                  <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-[#F0C43C]' : 'text-white/70'}`} />
+                  <span className="truncate">{item.label}</span>
+                </button>
+              </React.Fragment>
             );
           }
 
           return (
-            <div key={item.path} className="space-y-0.5">
+            <React.Fragment key={item.path}>
+              {sectionHeader}
+              <div className="space-y-0.5">
               <button
                 type="button"
                 aria-expanded={isExpanded}
@@ -197,11 +263,16 @@ export const PortalShell: React.FC<PortalShellProps> = ({
                 </div>
               )}
             </div>
+            </React.Fragment>
           );
         })}
       </nav>
 
       <div className="p-4 border-t border-white/12">
+        <div className="mb-3 space-y-1.5">
+          <p className="px-1 text-[10px] font-mono uppercase tracking-[0.14em] text-white/45">Appearance</p>
+          <ThemeToggle variant="segmented" />
+        </div>
         <div className="mb-3 px-1">
           <p className="text-sm font-semibold text-white truncate">{user?.name}</p>
           <p className="text-xs text-white/70 truncate">{user?.title || user?.email}</p>
@@ -253,7 +324,58 @@ export const PortalShell: React.FC<PortalShellProps> = ({
               <span className="text-[#063B47] font-semibold">{pageTitle}</span>
             </p>
           </div>
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+            {/* Role-Gated Quick Create Menu */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setQuickCreateOpen((v) => !v);
+                  setNotifOpen(false);
+                  setPresenceOpen(false);
+                }}
+                aria-label="Quick create actions"
+                aria-expanded={quickCreateOpen}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#063B47] hover:bg-[#0D6472] text-white text-xs font-semibold transition-colors shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Quick Create</span>
+              </button>
+              {quickCreateOpen && (
+                <div className="absolute right-0 mt-2 w-64 rounded-xl bg-white dark:bg-[#0E1F27] border border-[#DCE7EE] dark:border-[#244454] shadow-xl z-40 p-1.5">
+                  <div className="px-2.5 py-1.5 border-b border-[#E7F0F5] dark:border-[#213C49] flex items-center justify-between">
+                    <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-[#526872]">
+                      {portalTitle} Actions
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setQuickCreateOpen(false)}
+                      aria-label="Close quick create"
+                      className="text-[#526872] hover:text-[#063B47]"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <div className="py-1 space-y-0.5">
+                    {quickCreateItems.map((item) => (
+                      <button
+                        key={item.path}
+                        type="button"
+                        onClick={() => {
+                          setQuickCreateOpen(false);
+                          navigate(item.path);
+                        }}
+                        className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-[#F3F8FB] dark:hover:bg-[#152D38] transition-colors"
+                      >
+                        <p className="text-xs font-semibold text-[#063B47] dark:text-[#ECF6FA]">{item.label}</p>
+                        <p className="text-[11px] text-[#526872]">{item.subtitle}</p>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
             <button
               type="button"
               onClick={() => setPaletteOpen(true)}
@@ -306,6 +428,9 @@ export const PortalShell: React.FC<PortalShellProps> = ({
                 </div>
               )}
             </div>
+
+            {/* Quick Dark/Light Theme Toggle */}
+            <ThemeToggle variant="labeled" />
 
             {/* Live Activity Drawer Trigger (HR & Admin) */}
             {portal !== 'candidate' && (
